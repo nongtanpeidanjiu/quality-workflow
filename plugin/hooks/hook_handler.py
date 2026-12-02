@@ -57,7 +57,7 @@ def write_rule(root, st, path, cwd, cfg=None):
     if rel and rel.split("/")[0] in L.PLATFORM_DIRS:
         return None
     project_forbidden = (cfg or {}).get("forbidden_paths") or []
-    if rel and L.matches_any(rel, project_forbidden):
+    if rel and L.matches_any(rel, project_forbidden, root):
         return "%s 在项目规则禁止改动的范围内。" % rel
     if st is None:
         return None
@@ -73,9 +73,9 @@ def write_rule(root, st, path, cwd, cfg=None):
         return "任务处于 %s，成果已送检，不能再改。需要修改请用 qflow change。" % st["status"]
     if rel is None:
         return "这个路径在项目之外，不在已确认的范围内：%s。要改就先走变更流程。" % real
-    if L.matches_any(rel, st["scope"].get("forbidden")):
+    if L.matches_any(rel, st["scope"].get("forbidden"), root):
         return "%s 在禁止改动的范围内。范围外的问题只报告，不修改。" % rel
-    if not L.matches_any(rel, st["scope"].get("allowed")):
+    if not L.matches_any(rel, st["scope"].get("allowed"), root):
         return "%s 不在已确认的范围内。范围外的问题只报告；确实要改，先改任务单并走 qflow change。" % rel
     rec = st.get("fingerprints", {})
     if os.path.isfile(real):
@@ -351,7 +351,7 @@ def pre_tool(d, root):
             paths = [p]
     for p in paths:
         rel, _ = L.rel_to(root, p, cwd)
-        if rel and L.matches_any(rel, cfg.get("high_risk_paths")):
+        if rel and L.matches_any(rel, cfg.get("high_risk_paths"), root):
             risks.append("%s 是项目规则列出的高风险路径" % rel)
     st, err = L.resolve_task(root)
     # 先判断拒绝，全部通过后才问用户

@@ -177,6 +177,8 @@ def before_confirm(root, st):
     lines.append("  - 由用户决定的决定性的项，要有用户原话（可以在确认时一并拿到）：%s" % (names(user_pend) if user_pend else "都已有"))
     if agent_pend:
         lines.append("确认前不用完成的：由智能体验证的 %s，保持“待验证”即可，在用到它的步骤之前验证。不要为了确认去提前标成已验证或豁免。" % names(agent_pend))
+    if st["status"] == "待确认":
+        lines.append("这一版确认页是 %s 交给用户确认的，qflow confirm --quote 要引用这之后用户的回复。内容没改时，来回切换状态不会改变这个时间。" % L.fmt_time(page_since(st)))
     return "\n".join(lines)
 
 
@@ -221,8 +223,21 @@ def enter_ready(root, st, a):
         die("最近一次清单检查的结论是“%s”。按报告改好任务单后，要让检查员重新检查，通过了才能往下走。"
             "注意：清单检查只看清单本身；由你验证的项在确认前保持待验证即可，不需要提前验证。" % last.get("verdict"))
     st["direction_sig"] = L.direction_signature(parsed)
-    st["page_sig"] = L.page_signature(parsed)
+    set_page(st, parsed)
     transition(st, "待确认", a.reason or "")
+
+
+def set_page(st, parsed, changed=False):
+    """记下这一版确认页什么时候交给用户确认。内容没变、只是状态来回切换时不更新：
+    用户对这一版的回复继续有效。内容变了（含走 qflow change），之前的回复都不能再用。"""
+    sig = L.page_signature(parsed)
+    if changed or sig != st.get("page_sig") or not st.get("page_since"):
+        st["page_since"] = L.now()
+    st["page_sig"] = sig
+
+
+def page_since(st):
+    return st.get("page_since") or st["last_transition"]
 
 
 def require_same_direction(root, st):
@@ -322,7 +337,7 @@ def cmd_confirm(root, a):
         die("任务单和发给用户确认的内容不一致，已退回澄清中。请把最新内容重新发给用户。")
     ts = None
     if a.quote:
-        ts = L.verify_quote(root, a.quote, st["last_transition"])
+        ts = L.verify_quote(root, a.quote, page_since(st))
         for i in st["items"]:
             if i["level"] == L.DECISIVE and i["verifier"] == "用户" and not L.item_ok(root, st, i):
                 i.update(status="用户已确认", quote=a.quote, verified_ts=ts)
@@ -382,7 +397,7 @@ def cmd_change(root, a):
     L.apply_parsed(st, parsed)
     if a.reconfirm or changed:
         st["direction_sig"] = L.direction_signature(parsed)
-        st["page_sig"] = L.page_signature(parsed)
+        set_page(st, parsed, changed=True)
         transition(st, "待确认", "变更：%s" % a.note)
         msg = "目标、范围或判定标准有变化，已退回待确认，请让用户确认。"
     else:
@@ -430,7 +445,7 @@ def cmd_item(root, a):
             if used:
                 print("提醒：这份证据也用于 %s，请确认它确实分别支持这几项。" % "、".join(used))
         elif a.quote:
-            ts = L.verify_quote(root, a.quote, 0, short_after=max(created, st["last_transition"] if st["status"] == "待确认" else created))
+            ts = L.verify_quote(root, a.quote, 0, short_after=max(created, page_since(st) if st["status"] == "待确认" else created))
             it.update(status="用户已确认", quote=a.quote, verified_ts=ts)
             it.pop("evidence", None)
             print("%s 已由用户确认。" % a.id)
@@ -731,7 +746,7 @@ def cmd_fingerprint(root, a):
             targets = [k for k in sorted(diffs) if k == rel or k.startswith(rel.rstrip("/") + "/")]
         if not targets:
             die("这个路径没有未记录的差异。")
-        outside = [t for t in targets if not L.in_scope(st, t)]
+        outside = [t for t in targets if not L.in_scope(st, t, root)]
         if a.source == "own" and outside:
             die("这些改动超出了已确认的范围：%s。立即停止并告诉用户：能用基线恢复就恢复；用户同意保留时，用 --source user 和用户原话记录。" % "、".join(outside))
         if a.source != "own":

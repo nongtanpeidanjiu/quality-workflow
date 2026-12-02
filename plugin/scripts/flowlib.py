@@ -306,6 +306,7 @@ def verify_quote(root, quote, after, short_after=None):
     short_after：很短的话（如“好的”）必须晚于这个时间，防止拿更早的一句应答充当确认。"""
     if short_after is not None and len(_norm(CLAUSE_SPLIT.sub("", unicodedata.normalize("NFKC", quote or "")))) < SHORT_QUOTE:
         after = max(after, short_after)
+    early = None
     if not _norm(quote):
         raise FlowError("需要填写用户原话（--quote），请填用户回复的完整句子。")
     # 用户分几条回答的（比如点了几个选项），可以用分号把几条连起来引用，每一条都要是用户的原话。
@@ -325,10 +326,15 @@ def verify_quote(root, quote, after, short_after=None):
                     m = json.loads(line)
                 except ValueError:
                     continue
-                if m.get("ts", 0) > after and quote_matches(quote, m.get("text")):
-                    return m["ts"]
+                if quote_matches(quote, m.get("text")):
+                    if m.get("ts", 0) > after:
+                        return m["ts"]
+                    early = m.get("ts", 0)
     except OSError:
         pass
+    if early is not None:
+        raise FlowError("找到了这句话，但它是 %s 说的，早于 %s。这里要的是 %s 之后用户的新回复：把需要用户确认的内容发给用户，等用户回复后再引用。"
+                        "来回切换任务状态不会让这句话重新生效。" % (fmt_time(early), fmt_time(after), fmt_time(after)))
     raise FlowError("这句话不是 %s 之后用户说的完整句子。请先得到用户的回复，再引用完整原话。"
                     "用户分几条回答的（比如点了几个选项），可以用分号把几条原话连起来引用，不要加上问题的标题。" % fmt_time(after))
 
@@ -589,8 +595,23 @@ def match_pattern(rel, pat):
     return fnmatch.fnmatch(rel, pat)
 
 
-def matches_any(rel, patterns):
-    return any(match_pattern(rel, p) for p in patterns or [])
+def localize_pattern(pat, root):
+    """任务单里写了项目内的绝对路径时，换成相对项目的路径再比对。项目外的保持原样（hook 会按“项目之外”拦下）。"""
+    raw = (pat or "").strip()
+    if not root or not os.path.isabs(os.path.expanduser(raw)):
+        return pat
+    full = os.path.realpath(os.path.expanduser(raw))
+    base = os.path.realpath(root)
+    if norm(full) == norm(base):
+        return "."
+    if not norm(full).startswith(norm(base) + os.sep):
+        return pat
+    out = os.path.relpath(full, base).replace(os.sep, "/")
+    return out + "/" if raw.endswith(("/", "\\")) else out
+
+
+def matches_any(rel, patterns, root=None):
+    return any(match_pattern(rel, localize_pattern(p, root)) for p in patterns or [])
 
 
 def in_temp(real):
@@ -646,14 +667,14 @@ def diff_fingerprints(root, st):
     return diffs
 
 
-def in_scope(st, rel):
+def in_scope(st, rel, root=None):
     scope = st.get("scope", {})
-    return matches_any(rel, scope.get("allowed")) and not matches_any(rel, scope.get("forbidden"))
+    return matches_any(rel, scope.get("allowed"), root) and not matches_any(rel, scope.get("forbidden"), root)
 
 
 def outcome_digest(root, st):
     """检查结论绑定范围内的成果和快照；范围外差异由差异检查单独阻止。"""
-    cur = {k: v for k, v in scan_project(root).items() if in_scope(st, k)}
+    cur = {k: v for k, v in scan_project(root).items() if in_scope(st, k, root)}
     return text_hash(json.dumps([cur, st.get("snapshots", {})], sort_keys=True))
 
 
@@ -674,7 +695,7 @@ def make_baseline(root, st):
     skipped = []
     for rel in st["fingerprints"]:
         src = os.path.join(root, rel)
-        if not in_scope(st, rel) or not os.path.isfile(src):
+        if not in_scope(st, rel, root) or not os.path.isfile(src):
             continue
         total += os.path.getsize(src)
         if total > MAX_BASELINE_BYTES:

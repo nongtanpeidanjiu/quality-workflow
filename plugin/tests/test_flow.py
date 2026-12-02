@@ -1332,5 +1332,77 @@ class Stuck043(Base):
         self.assertIn("不必在确认前", reason)
 
 
+class Stuck044(Base):
+    """2026-12-02 的事故：任务单内容没变，只是状态来回切了一次，用户刚说的“确认”就作废了。"""
+
+    def test_flip_without_content_change_keeps_reply_valid(self):
+        self.start()
+        self.q("state", "待确认")
+        self.q("state", "澄清中", "--reason", "误操作")
+        self.say("确认，写入")
+        self.q("state", "待确认")
+        self.q("confirm", "--quote", "确认，写入")
+        self.assertEqual(self.state()["status"], "执行中")
+
+    def test_repeated_flips_do_not_push_baseline(self):
+        self.start()
+        self.q("state", "待确认")
+        self.say("确认")
+        for _ in range(2):
+            self.q("state", "澄清中", "--reason", "x")
+            self.q("state", "待确认")
+        out = self.q("status")
+        self.assertIn("交给用户确认的", out)
+        self.q("confirm", "--quote", "确认")
+
+    def test_content_change_needs_new_reply(self):
+        self.start()
+        self.q("state", "待确认")
+        self.q("state", "澄清中", "--reason", "改任务单")
+        self.say("确认，写入")
+        self.write_sheet(GOOD.replace("新用户照着能装好。", "新用户照着能装好，五分钟内。"))
+        self.q("check", "--report", self.report(ctype="清单"))
+        self.q("state", "待确认")
+        out = self.q("confirm", "--quote", "确认，写入", ok=False)
+        self.assertIn("早于", out)
+        self.assertIn("来回切换", out)
+        self.say("可以，就按这一版")
+        self.q("confirm", "--quote", "可以，就按这一版")
+
+    def test_reply_before_change_cannot_confirm_change(self):
+        # 12-01 的正常例子：用户先提要求，智能体再写进任务单走变更，必须拿到之后的新回复
+        self.to_executing()
+        self.say("同意，开始改，范围加上 src")
+        self.write_sheet(GOOD.replace("- docs/\n", "- docs/\n- src/\n"))
+        self.q("change", "--note", "扩大范围")
+        self.q("state", "澄清中", "--reason", "x")
+        self.q("check", "--report", self.report(ctype="清单"))
+        self.q("state", "待确认")
+        self.q("confirm", "--quote", "同意，开始改，范围加上 src", ok=False)
+        self.say("确认，按此范围改")
+        self.q("confirm", "--quote", "确认，按此范围改")
+
+    def test_failed_confirm_then_retry_with_same_content(self):
+        self.start()
+        self.q("state", "待确认")
+        self.say("好")
+        self.q("confirm", "--quote", "随便一句", ok=False)
+        self.q("confirm", "--quote", "好")
+        self.assertEqual(self.state()["status"], "执行中")
+
+    def test_absolute_path_in_scope_matches(self):
+        self.q("start", "--title", "guide", "--request", "写个指南")
+        self.write_sheet(GOOD.replace("- docs/\n", "- %s/docs/\n" % self.root).replace("- docs/private/\n", "- %s/docs/private/\n" % self.root))
+        self.say("对，就按你说的理解来做")
+        self.q("understand", "--text", RESTATE, "--quote", "对，就按你说的理解来做")
+        self.q("check", "--report", self.report(ctype="清单"))
+        self.q("state", "待确认")
+        self.say("可以")
+        self.q("confirm", "--quote", "可以")
+        self.assertNotEqual(self.decision(self.pre_write(os.path.join(self.root, "docs", "guide.md"))), "deny")
+        self.assertEqual(self.decision(self.pre_write(os.path.join(self.root, "docs", "private", "a.md"))), "deny")
+        self.assertEqual(self.decision(self.pre_write(os.path.join(self.root, "src", "app.py"))), "deny")
+
+
 if __name__ == "__main__":
     unittest.main()
