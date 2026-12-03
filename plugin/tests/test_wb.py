@@ -36,7 +36,7 @@ class WB(unittest.TestCase):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="qwb-proj-"))
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="qwb-home-"))
         os.makedirs(os.path.join(self.root, "docs"))
-        self.env = dict(os.environ, HOME=self.home, USERPROFILE=self.home, CODEBUDDY_PROJECT_DIR=self.root, QFLOW_PYTHON=sys.executable, QFLOW_NO_UPDATE_CHECK="1")
+        self.env = dict(os.environ, HOME=self.home, USERPROFILE=self.home, CODEBUDDY_PROJECT_DIR=self.root, QFLOW_PYTHON=sys.executable, QFLOW_NO_UPDATE_CHECK="1", QFLOW_NO_AUTO_UPDATE="1")
         for k in ("CLAUDE_PROJECT_DIR", "QFLOW_DISABLED", "QFLOW_NO_HEARTBEAT", "WORKBUDDY_CONFIG_DIR"):
             self.env.pop(k, None)
 
@@ -132,16 +132,98 @@ class WB(unittest.TestCase):
         with open(os.path.join(self.home, ".quality-workflow", "latest.json"), "w") as f:
             json.dump(dict(ts=int(time.time() * 1000), version=version, **extra), f)
 
-    def test_update_notice_once_per_day(self):
-        env = dict(self.env)
+    def write_installed(self, version):
+        d = os.path.join(self.home, ".workbuddy", "plugins")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "installed_plugins.json"), "w") as f:
+            json.dump({"plugins": {"quality-workflow@quality-workflow-market": [{"version": version}]}}, f)
+        with open(os.path.join(d, "known_marketplaces.json"), "w") as f:
+            json.dump({"quality-workflow-market": {"type": "github", "autoUpdate": True}}, f)
+
+    def update_env(self):
+        # 后台会真的启动自动更新：用一个什么都不做的假 WorkBuddy 程序，保证测试绝不会碰到真实的 WorkBuddy。
+        noop = os.path.join(self.home, "noop-engine.mjs")
+        with open(noop, "w") as f:
+            f.write("process.exit(0);\n")
+        env = dict(self.env, QFLOW_WB_ENGINE=noop, WORKBUDDY_CONFIG_DIR=os.path.join(self.home, ".workbuddy"))
         env.pop("QFLOW_NO_UPDATE_CHECK")
+        env.pop("QFLOW_NO_AUTO_UPDATE")
+        return env
+
+    def test_reminder_when_user_turned_off_auto_update(self):
+        env = dict(self.update_env(), QFLOW_NO_AUTO_UPDATE="1")
         self.write_latest("99.0.0")
         out = self.hook("SessionStart", env=env, source="startup")
-        self.assertIn("99.0.0", out["hookSpecificOutput"]["additionalContext"])
-        self.assertIn("update.mjs", out["hookSpecificOutput"]["additionalContext"])
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("用户关掉了自动更新", ctx)
+        self.assertIn("update.mjs", ctx)
+
+    def test_failed_auto_update_falls_back_to_reminder_once_per_day(self):
+        env = self.update_env()
+        self.write_latest("99.0.0")
+        out = self.hook("SessionStart", env=env, source="startup")
+        self.assertNotIn("99.0.0", out["hookSpecificOutput"]["additionalContext"])  # 先在后台自动更新，不打扰用户
+        with open(os.path.join(self.home, ".quality-workflow", "auto-update.json"), "w") as f:
+            json.dump({"ts": int(time.time() * 1000), "target": "99.0.0", "ok": False}, f)
+        out = self.hook("SessionStart", env=env, source="startup")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("自动更新没有成功", ctx)
+        self.assertIn("update.mjs", ctx)
+        self.assertIn("最终回复的最后", ctx)
         self.assertIn("更新插件", out.get("systemMessage", ""))
         out = self.hook("SessionStart", env=env, source="startup")
         self.assertNotIn("99.0.0", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_installed_update_told_once_at_end_of_reply(self):
+        env = self.update_env()
+        self.write_installed("99.0.0")
+        out = self.hook("SessionStart", env=env, source="startup")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("已自动更新到 99.0.0", ctx)
+        self.assertIn("最终回复的最后", ctx)
+        self.assertNotIn("update.mjs", ctx)  # 不用用户再说“更新插件”
+        out = self.hook("SessionStart", env=env, source="startup")
+        self.assertNotIn("99.0.0", out["hookSpecificOutput"]["additionalContext"])
+
+    def fake_updating_engine(self, version):
+        # 假的 WorkBuddy 程序：收到“更新插件”就把安装记录改成新版本。保证测试绝不会碰到真实的 WorkBuddy。
+        fake = os.path.join(self.home, "fake-engine.mjs")
+        installed = os.path.join(self.home, ".workbuddy", "plugins", "installed_plugins.json")
+        with open(fake, "w") as f:
+            f.write("import fs from 'node:fs';\nconst a = process.argv.slice(2);\n"
+                    "if (a[1] === 'update') fs.writeFileSync(%s, JSON.stringify({plugins: {'quality-workflow@quality-workflow-market': [{version: %s}]}}));\n"
+                    "process.exit(0);\n" % (json.dumps(installed), json.dumps(version)))
+        return dict(self.update_env(), QFLOW_WB_ENGINE=fake)
+
+    def test_auto_update_without_asking(self):
+        self.write_installed("0.0.1")
+        self.write_latest("99.0.0")
+        env = self.fake_updating_engine("99.0.0")
+        r = subprocess.run([NODE, os.path.join(PLUGIN, "bin", "auto-update.mjs")], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        qw = os.path.join(self.home, ".quality-workflow")
+        res = json.load(open(os.path.join(qw, "auto-update.json")))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["installed"], "99.0.0")
+        self.assertFalse(os.path.exists(os.path.join(qw, "auto-update.lock")))
+        out = self.hook("SessionStart", env=self.update_env(), source="startup")
+        self.assertIn("已自动更新到 99.0.0", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_auto_update_skips_when_locked_or_not_installed_by_market(self):
+        self.write_latest("99.0.0")
+        env = self.fake_updating_engine("99.0.0")
+        qw = os.path.join(self.home, ".quality-workflow")
+        script = os.path.join(PLUGIN, "bin", "auto-update.mjs")
+        subprocess.run([NODE, script], env=env, capture_output=True, text=True)
+        self.assertFalse(os.path.exists(os.path.join(qw, "auto-update.json")))  # 没有安装记录：不动
+        self.write_installed("0.0.1")
+        open(os.path.join(qw, "auto-update.lock"), "w").close()
+        subprocess.run([NODE, script], env=env, capture_output=True, text=True)
+        self.assertFalse(os.path.exists(os.path.join(qw, "auto-update.json")))  # 别的任务正在更新：不动
+        env["QFLOW_NO_AUTO_UPDATE"] = "1"
+        os.remove(os.path.join(qw, "auto-update.lock"))
+        subprocess.run([NODE, script], env=env, capture_output=True, text=True)
+        self.assertFalse(os.path.exists(os.path.join(qw, "auto-update.json")))  # 用户关掉了：不动
 
     def test_no_notice_when_current_or_disabled(self):
         env = dict(self.env)
@@ -151,8 +233,9 @@ class WB(unittest.TestCase):
         out = self.hook("SessionStart", env=env, source="startup")
         self.assertNotIn("新版本", out["hookSpecificOutput"]["additionalContext"])
         self.write_latest("99.0.0")
+        self.write_installed("99.0.0")
         out = self.hook("SessionStart", source="startup")
-        self.assertNotIn("新版本", out["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("99.0.0", out["hookSpecificOutput"]["additionalContext"])
 
     def test_doctor_pass_survives_version_change(self):
         os.makedirs(os.path.join(self.home, ".quality-workflow"), exist_ok=True)

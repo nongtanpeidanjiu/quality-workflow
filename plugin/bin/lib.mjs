@@ -131,16 +131,31 @@ export function doctorPassed() {
   } catch { return false; }
 }
 
-// 新版本提醒：读后台查询的结果，过期了就在后台再查一次（不等结果）。
-// 返回提醒文字；没有新版本、关掉了检查、或者今天已经提醒过，返回空。
-export function updateNotice({ compare, spawnCheck }) {
-  if (process.env.QFLOW_NO_UPDATE_CHECK === "1") return "";
+// 新版本：查询在后台做（过期了就再查，不等结果）；查到新版本由 auto-update.mjs 在后台直接更新。
+// 返回要告诉用户的事：{ kind: "installed" | "failed", version }，没有要说的返回 null。
+// installed：新版本已经装上（自动更新或 WorkBuddy 自己更新的），重启后生效。
+// failed：自动更新没成功；available：用户关掉了自动更新。这两种都提醒用户说“更新插件”。同一件事 24 小时内只说一次。
+export function updateStatus({ compare, installedVersion, spawnCheck, spawnAuto }) {
+  if (process.env.QFLOW_NO_UPDATE_CHECK === "1") return null;
   const file = path.join(STATE_HOME, "latest.json");
   let latest = null;
   try { latest = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* 还没查过 */ }
-  if (!latest || Date.now() - (latest.ts || 0) > 24 * 3600 * 1000) spawnCheck();
-  if (!latest?.version || compare(latest.version, VERSION) <= 0) return "";
-  if (latest.notified === latest.version && Date.now() - (latest.notifiedAt || 0) < 24 * 3600 * 1000) return "";
-  try { fs.writeFileSync(file, JSON.stringify({ ...latest, notified: latest.version, notifiedAt: Date.now() }, null, 2)); } catch { /* 记不下就下次再提醒 */ }
-  return latest.version;
+  const day = 24 * 3600 * 1000;
+  if (!latest || Date.now() - (latest.ts || 0) > day) spawnCheck();
+  let say = null;
+  if (installedVersion && compare(installedVersion, VERSION) > 0) {
+    say = { kind: "installed", version: installedVersion };
+  } else if (latest?.version && compare(latest.version, VERSION) > 0) {
+    let res = null;
+    try { res = JSON.parse(fs.readFileSync(path.join(STATE_HOME, "auto-update.json"), "utf8")); } catch { /* 还没试过 */ }
+    const tried = res && res.target === latest.version;
+    if (process.env.QFLOW_NO_AUTO_UPDATE === "1") say = { kind: "available", version: latest.version };
+    else if (tried && !res.ok && Date.now() - (res.ts || 0) < day) say = { kind: "failed", version: latest.version };
+    else if (!tried || Date.now() - (res.ts || 0) > 3600 * 1000) spawnAuto();
+  }
+  if (!say) return null;
+  const key = `${say.kind}:${say.version}`;
+  if (latest?.notified === key && Date.now() - (latest.notifiedAt || 0) < day) return null;
+  try { fs.mkdirSync(STATE_HOME, { recursive: true }); fs.writeFileSync(file, JSON.stringify({ ...(latest || {}), notified: key, notifiedAt: Date.now() }, null, 2)); } catch { /* 记不下就下次再说 */ }
+  return say;
 }

@@ -173,7 +173,7 @@ def session_start(d):
         messages.append("quality-workflow 插件还没有完成安装自检，智能体会先运行自检。")
     latest = C.update_notice()
     if latest:
-        notes.append("【quality-workflow】插件有新版本 %s（当前 %s）。在第一次回复用户时，用一句话告诉用户：“quality-workflow 插件有新版本 %s，说‘更新插件’即可升级，升级后需要在 Settings > Hooks 里重新信任它的钩子。”然后照常处理用户的请求。用户说“更新插件”时，运行：%s update ，把输出原样告诉用户。"
+        notes.append("【quality-workflow】插件有新版本 %s（当前 %s）。照常处理用户的请求，在这一轮最终回复的最后，单独一行告诉用户：“quality-workflow 插件有新版本 %s，说‘更新插件’即可升级，升级后需要在 Settings > Hooks 里重新信任它的钩子。”不要放在开头或工具调用之前，那里的文字可能被折叠，用户看不到。用户说“更新插件”时，运行：%s update ，把输出原样告诉用户。"
                      % (latest, C.VERSION, latest, q))
         messages.append("quality-workflow 插件有新版本 %s，说“更新插件”即可升级。" % latest)
     spec["additionalContext"] = "\n".join(notes + [spec.get("additionalContext") or ""]).strip()

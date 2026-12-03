@@ -174,6 +174,7 @@ class Adapter(Base):
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertNotIn("安装自检", ctx)
         self.assertIn("99.0.0", ctx)
+        self.assertIn("最终回复的最后", ctx)  # 写在开头会被折叠，用户看不到
         self.assertIn("重新信任", ctx)
         self.assertNotIn("99.0.0", self.hook("SessionStart", env=env, source="startup")["hookSpecificOutput"]["additionalContext"])  # 每天只提醒一次
 
