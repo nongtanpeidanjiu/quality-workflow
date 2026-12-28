@@ -421,7 +421,7 @@ def inject_text(root, st, err):
     if err:
         return head + err
     i = st.get("inject") or {}
-    cur = next((s for s in st.get("steps", []) if s["status"] in ("进行中", "返工", "不合格", "待开始")), None)
+    cur = next((s for s in st.get("steps", []) if s["status"] in ("进行中", "返工", "不合格", "需复核", "待开始")), None)
     parts = [head, "任务 %s，状态：%s，确认页版本 v%d。" % (st["id"], st["status"], st["req_version"])]
     if st["status"] == "澄清中" or not i:
         parts.append("用户原话：%s" % st.get("request", ""))
@@ -468,6 +468,7 @@ def subagent_start(d, root):
     st, _ = L.resolve_task(root)
     if st:
         st["check_start"] = L.outcome_digest(root, st)
+        st["check_plan"] = L.checklist_key(L.read_sheet(root, st))
         L.save_task(root, st)
     emit()
 
@@ -487,6 +488,8 @@ def subagent_stop(d, root):
     tampered = bool(st.get("check_start")) and st["check_start"] != digest
     st.setdefault("captured", []).append({"path": path, "hash": L.sha(path), "ts": L.now(), "tampered": tampered, "req_version": st["req_version"], "outcome": digest, "items": L.items_digest(st)})
     st.pop("check_start", None)
+    plan = L.checklist_key(L.read_sheet(root, st))
+    st["captured"][-1].update(checklist=plan, plan_changed=st.pop("check_plan", plan) != plan)
     L.save_task(root, st)
     emit()
 

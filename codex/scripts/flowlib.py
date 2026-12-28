@@ -436,11 +436,20 @@ def parse_items(text):
     return items
 
 
+def checklist_key(text):
+    """只绑定检查员要核对的清单和步骤，不因增补进度说明而失效。"""
+    sec = sections(text)
+    return text_hash(json.dumps([sec.get("关键项清单"), sec.get("步骤和控制点")]))
+
+
 def parse_sheet(text):
     sec = sections(text)
     _, steps = parse_table(sec.get("步骤和控制点"))
     criteria = {s.get("编号", ""): s.get("判定标准", "") for s in steps}
     uses = {s.get("编号", ""): re.findall(r"K\d+", s.get("用到的关键项", "") or "") for s in steps}
+    items = parse_items(sec.get("关键项清单"))
+    intermediate = {i["id"] for i in items if i["type"] == "中间成果"}
+    outputs = {s.get("编号", ""): [k for k in re.findall(r"K\d+", s.get("产出", "")) if k in intermediate] for s in steps}
     allowed = path_items(sec.get("允许改动"), "允许改动")
     return {
         "goal": sec.get("目标", ""),
@@ -453,7 +462,7 @@ def parse_sheet(text):
         "steps": [s.get("编号", "") for s in steps if s.get("编号")],
         "criteria": criteria,
         "uses": uses,
-        "items": parse_items(sec.get("关键项清单")),
+        "outputs": outputs, "items": items, "checklist": checklist_key(text),
     }
 
 
@@ -488,6 +497,7 @@ def check_sheet_complete(text):
 
 
 def apply_parsed(st, parsed):
+    st["checklist"] = parsed["checklist"]
     st["scope"] = {"allowed": parsed["allowed"], "forbidden": parsed["forbidden"], "no_file_output": parsed["no_file_output"]}
     st["inject"] = {"goal": parsed["goal"], "not_doing": parsed["not_doing"], "success": parsed["success"]}
     st["criteria_hash"] = text_hash(json.dumps(parsed["criteria"], ensure_ascii=False, sort_keys=True))
@@ -496,6 +506,7 @@ def apply_parsed(st, parsed):
     for sid in parsed["steps"]:
         step = existing.get(sid) or {"id": sid, "status": "待开始"}
         step["uses"] = parsed["uses"].get(sid, [])
+        step["outputs"] = parsed["outputs"].get(sid, [])
         new_steps.append(step)
     st["steps"] = new_steps
 
@@ -515,13 +526,50 @@ def item_ok(root, st, it):
 
 
 def pending_decisive(root, st, ids=None):
+    if ids is not None:
+        # 直接使用测算表时，原始证据也必须仍然有效。
+        ids = set(ids)
+        while True:
+            n = len(ids)
+            for step in st.get("steps", []):
+                if ids.intersection(step.get("outputs", [])):
+                    ids.update(step["uses"])
+            if n == len(ids):
+                break
     return [i for i in st.get("items", []) if i["level"] == DECISIVE and (ids is None or i["id"] in ids) and not item_ok(root, st, i)]
 
 
-def mark_steps_recheck(st, item_ids):
-    for s in st.get("steps", []):
-        if s["status"] in ("待核验", "通过") and set(s.get("uses", [])) & set(item_ids):
-            s["status"] = "需复核"
+def mark_steps_recheck(st, item_ids, failed=False):
+    """沿“用到的关键项 → 产出（K编号）”追到下游。缺少关联时保守复核。"""
+    dirty = set(item_ids)
+    if not dirty and not failed:
+        return []
+    steps = st.get("steps", [])
+    linked = {k for s in steps for k in s.get("uses", []) + s.get("outputs", [])}
+    produced = {k for s in steps for k in s.get("outputs", [])}
+    unknown = {i["id"] for i in st["items"] if i["type"] == "中间成果" and i["id"] not in produced}
+    full = failed and (not dirty or not dirty <= linked or bool(unknown & linked))
+    if dirty:
+        dirty.update(unknown & linked)
+    affected = set()
+    while True:
+        n = len(dirty)
+        for s in steps:
+            outputs = s.get("outputs", [])
+            if full or dirty.intersection(s.get("uses", []) + outputs):
+                affected.add(s["id"])
+                dirty.update(outputs)
+        if len(dirty) == n:
+            break
+    for i in st["items"]:
+        if i["id"] in dirty:
+            i["status"] = "待验证"
+            for key in ("evidence", "quote", "verified_ts"):
+                i.pop(key, None)
+    for s in steps:
+        if s["id"] in affected and s["status"] in ("待核验", "通过"):
+            s["status"] = "不合格" if failed else "需复核"
+    return sorted(dirty)
 
 
 def sync_items(st, rows, approved=False):
@@ -536,12 +584,9 @@ def sync_items(st, rows, approved=False):
             continue
         if confirmed and cur["level"] == DECISIVE and r["level"] != DECISIVE:
             need.append("%s 从决定性降为%s" % (r["id"], r["level"]))
-        if cur["name"] != r["name"] or (r["level"] == DECISIVE and cur["level"] != DECISIVE):
-            if cur.get("status") != "待验证":
-                reset.append(r["id"])
-            cur.update(status="待验证")
-            cur.pop("evidence", None)
-            cur.pop("quote", None)
+        if any(cur.get(key) != r[key] for key in ("name", "type", "level", "verifier", "method")):
+            reset.append(r["id"])
+            cur["created"] = now()
         cur.update(name=r["name"], type=r["type"], level=r["level"], verifier=r["verifier"], method=r["method"])
         out.append(cur)
     for iid, cur in old.items():
@@ -550,17 +595,16 @@ def sync_items(st, rows, approved=False):
     if need and not approved:
         raise FlowError("降低或删除决定性的项要用户同意：%s。请用 qflow change --note 说明 --quote 用户原话。" % "；".join(need))
     st["items"] = out
-    mark_steps_recheck(st, reset)
-    return reset, need
+    return mark_steps_recheck(st, reset), need
 
 
 def items_digest(st):
-    rows = [[i["id"], i["name"], i["level"], i.get("status"), (i.get("evidence") or {}).get("file"), (i.get("evidence") or {}).get("hash"), i.get("quote")] for i in st.get("items", []) if i["level"] == DECISIVE]
+    rows = [[i["id"], i["name"], i["level"], i["type"], i["verifier"], i["method"], i.get("status"), (i.get("evidence") or {}).get("file"), (i.get("evidence") or {}).get("hash"), i.get("quote")] for i in st.get("items", []) if i["level"] == DECISIVE]
     return text_hash(json.dumps(rows, ensure_ascii=False, sort_keys=True))
 
 
 def page_signature(parsed):
-    return text_hash(json.dumps([direction_signature(parsed), parsed["items"], parsed["uses"]], ensure_ascii=False, sort_keys=True))
+    return text_hash(json.dumps([direction_signature(parsed), parsed["checklist"]]))
 
 
 def direction_signature(parsed):
@@ -644,7 +688,7 @@ def scan_project(root):
                 continue
             rel = unicodedata.normalize("NFC", os.path.relpath(full, root).replace(os.sep, "/"))
             stat = os.stat(full)
-            key = [stat.st_mtime, stat.st_size]
+            key = [stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size]
             hit = cache.get(rel)
             digest = hit[1] if hit and hit[0] == key else sha(full)
             new_cache[rel] = [key, digest]
@@ -715,6 +759,10 @@ def latest_check(st, ctype):
 
 
 def checks_valid(root, st, ctype="交付", step=None):
+    if not st.get("checks"):
+        return []
+    if ctype == "交付" and (pending_decisive(root, st) or st.get("checklist") != checklist_key(read_sheet(root, st))):
+        return []
     digest = outcome_digest(root, st)
     idigest = items_digest(st)
     out = []
@@ -732,10 +780,8 @@ def latest_valid_verdict(root, st):
 
 
 def has_valid_pass(root, st):
-    for c in checks_valid(root, st):
-        if c.get("verdict") in ("通过", "用户裁定通过"):
-            return True
-    return False
+    last = latest_check(st, "交付")
+    return bool(last and last.get("verdict") in ("通过", "用户裁定通过") and last in checks_valid(root, st))
 
 
 def steps_ready(st):

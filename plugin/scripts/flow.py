@@ -174,7 +174,7 @@ def before_confirm(root, st):
     lines.append("  - 开工前的复述确认：%s" % ("已完成" if st.get("understood") else "还没有"))
     last = L.latest_check(st, "清单")
     lines.append("  - 清单检查通过：%s" % ("已通过" if last and last.get("verdict") in ("通过", "用户裁定") else ("最近一次是“%s”" % last.get("verdict") if last else "还没做")))
-    lines.append("  - 由用户决定的决定性的项，要有用户原话（可以在确认时一并拿到）：%s" % (names(user_pend) if user_pend else "都已有"))
+    lines.append("  - 由用户决定的项，按项引用原话（item verify <编号> --quote）：%s" % (names(user_pend) if user_pend else "都已有"))
     if agent_pend:
         lines.append("确认前不用完成的：由智能体验证的 %s，保持“待验证”即可，在用到它的步骤之前验证。不要为了确认去提前标成已验证或豁免。" % names(agent_pend))
     if st["status"] == "待确认":
@@ -222,6 +222,8 @@ def enter_ready(root, st, a):
             die(ask_user_about_checklist(n))
         die("最近一次清单检查的结论是“%s”。按报告改好任务单后，要让检查员重新检查，通过了才能往下走。"
             "注意：清单检查只看清单本身；由你验证的项在确认前保持待验证即可，不需要提前验证。" % last.get("verdict"))
+    if last.get("checklist") != parsed["checklist"]:
+        die("清单或步骤与上次检查不一致，请重新检查当前清单并登记报告。")
     st["direction_sig"] = L.direction_signature(parsed)
     set_page(st, parsed)
     transition(st, "待确认", a.reason or "")
@@ -245,21 +247,57 @@ def require_same_direction(root, st):
     parsed = L.check_sheet_complete(L.read_sheet(root, st))
     if L.direction_signature(parsed) != st.get("direction_sig"):
         die("任务单的目标、范围或判定标准和用户确认的不一致。请先运行 qflow change。")
+    if st.get("checklist") != parsed["checklist"]:
+        die("关键项或步骤有变化。请用 qflow change 登记后再核对受影响的内容。")
+
+
+def plan_replacement(root, st, a):
+    """从已通过的原文预计算唯一允许的替换。只保留指纹，不复制正文。"""
+    path, old, new = a.replace
+    rel, real = L.rel_to(root, path)
+    if (not rel or not L.in_scope(st, rel, root) or rel not in st["fingerprints"]
+            or not rel.lower().endswith((".md", ".txt", ".markdown"))):
+        die("只能精确替换范围内已检查的文本文件，其他情况请用普通变更。")
+    if (not old.strip() or not new.strip() or old == new
+            or re.search(r"[\d\r\n不未无非禁否免仅限]|不得|必须|除外|可以|允许|\b(?:not|no|never|must)\b", old + " " + new, re.I)):
+        die("小改动只接受不含数字、否定或限制条件的单行文字替换。请改用普通变更。")
+    block_on_diffs(root, st)
+    if st["status"] != "待关闭" or not L.has_valid_pass(root, st):
+        die("没有当前版本的交付检查通过记录，请用普通变更。")
+    try:
+        with open(real, encoding="utf-8", newline="") as f:
+            original = f.read()
+    except (UnicodeError, OSError):
+        die("无法按 UTF-8 文本核对，请用普通变更。")
+    if (L.text_hash(original) != st["fingerprints"][rel] or "\x00" in original
+            or original.count(old) != 1):
+        die("原文有变化，或找不到唯一的替换位置。请核对原文或用普通变更。")
+    expected = dict(st["fingerprints"])
+    expected[rel] = L.text_hash(original.replace(old, new, 1))
+    return {"note": a.note, "path": rel, "expected": expected, "ts": L.now(),
+            "snapshots": st.get("snapshots", {}), "check_ts": L.latest_check(st, "交付")["ts"]}
 
 
 def settle_light_change(root, st):
-    """小改动：没动决定性的项时，之前通过的交付检查继续有效，改动清单留给检查员和用户核对。"""
     lp = st.pop("light_pending", None)
     if not lp:
         return
-    before, after = lp.get("fingerprints", {}), st.get("fingerprints", {})
-    files = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
-    st.setdefault("light_changes", []).append({"note": lp["note"], "ts": lp["ts"], "files": files})
-    if lp.get("check_ts") is None:
-        return
-    for c in st["checks"]:
-        if c.get("type") == "交付" and c.get("ts") == lp["check_ts"]:
-            c.update(req_version=st["req_version"], outcome=L.outcome_digest(root, st), items=L.items_digest(st), carried=True)
+    last = L.latest_check(st, "交付")
+    if (lp.get("expected") != st["fingerprints"] or lp.get("snapshots") != st.get("snapshots", {})
+            or not last or last["ts"] != lp.get("check_ts") or last["items"] != L.items_digest(st)
+            or last.get("checklist") != st.get("checklist")):
+        die("实际差异超出指定替换或验证依据已变，不能沿用旧检查。先核对差异，保留用户改动。修正误改或用 qflow change --note 说明 走普通变更。")
+    st.setdefault("light_changes", []).append({"note": lp["note"], "ts": lp["ts"], "files": [lp["path"]]})
+    st["checks"].append(dict(last, ts=L.now(), req_version=st["req_version"],
+                             outcome=L.outcome_digest(root, st), carried=True))
+
+
+def decision_time(root, quote, after, short_after=None):
+    """原话仍须由执行者判断含义。明显的问句、待定答复不能当作确认。"""
+    ts = L.verify_quote(root, quote, after, short_after)
+    if re.search(r"[?？]$|(?:还没定|尚未决定|暂不决定|待定|不同意|不确认|不对)[。！!]*$", quote.strip()):
+        die("这句话是提问、否定或尚未决定。请先澄清，只给已回答的事项登记明确原话。")
+    return ts
 
 
 def cmd_understand(root, a):
@@ -268,10 +306,17 @@ def cmd_understand(root, a):
         die("复述确认在澄清中记录，当前是 %s。" % st["status"])
     if len((a.text or "").strip()) < 10:
         die("--text 要写你发给用户的复述：要做成什么、给谁用、不动什么，以及打算分哪几步做。")
-    ts = L.verify_quote(root, a.quote, st["created"])
-    st["understood"] = {"text": a.text.strip(), "quote": a.quote, "ts": ts}
+    ts = decision_time(root, a.quote, st["created"])
+    # 只绑定当时已经写明的单一用途。先复述后填表时由执行者逐项引用原话。
+    try:
+        rows = L.parse_items(L.sections(L.read_sheet(root, st)).get("关键项清单"))
+    except L.FlowError:
+        rows = []  # 尚未填写的模板
+    purpose = [i for i in rows if i["type"] == "理解" and i["verifier"] == "用户" and i["level"] == L.DECISIVE]
+    st["understood"] = {"text": a.text.strip(), "quote": a.quote, "ts": ts,
+                        "purpose": purpose[0] if len(purpose) == 1 else None}
     L.save_task(root, st)
-    print("已记录：用户确认了你的复述。接着做输入检验、列关键项、排步骤。检验中发现必须由用户决定的事，集中再问一次；没有就不用再打扰用户。")
+    print("已记录：用户确认了你的复述。接着做输入检验、列关键项、排步骤。只问未决定的事项，已明确的用 item verify 逐项引用原话。")
 
 
 def require_items_verified(root, st, what):
@@ -335,23 +380,21 @@ def cmd_confirm(root, a):
         transition(st, "澄清中", "任务单在用户确认前被改动")
         L.save_task(root, st)
         die("任务单和发给用户确认的内容不一致，已退回澄清中。请把最新内容重新发给用户。")
-    ts = None
-    if a.quote:
-        ts = L.verify_quote(root, a.quote, page_since(st))
-        for i in st["items"]:
-            if i["level"] == L.DECISIVE and i["verifier"] == "用户" and not L.item_ok(root, st, i):
-                i.update(status="用户已确认", quote=a.quote, verified_ts=ts)
-    elif st.get("direction_confirm"):
-        die("这个任务确认之后又有变化，需要用户重新确认。请把变化告诉用户，得到新的回复后用 qflow confirm --quote。之前的回复不能再用。")
-    else:
-        # 第一次确认：用户已经确认过复述，“理解”类的项沿用那次回复；其余要用户定的项仍要有原话。
-        u = st["understood"]
-        for i in st["items"]:
-            if i["level"] == L.DECISIVE and i["verifier"] == "用户" and i["type"] == "理解" and not L.item_ok(root, st, i):
-                i.update(status="用户已确认", quote=u["quote"], verified_ts=u["ts"])
-    lack = [i for i in L.pending_decisive(root, st) if i["verifier"] == "用户"]
+    ts = decision_time(root, a.quote, page_since(st)) if a.quote else None
+    if st.get("direction_confirm") and not a.quote:
+        die("这个任务确认之后又有变化，需要用户重新确认。请用 qflow confirm --quote 引用对本次变化的新回复。")
+    user_items = [i for i in st["items"] if i["level"] == L.DECISIVE and i["verifier"] == "用户"]
+    u = st["understood"]
+    for i in user_items:
+        if L.item_ok(root, st, i) or i["type"] != "理解":
+            continue
+        if a.quote and len(user_items) == 1:
+            i.update(status="用户已确认", quote=a.quote, verified_ts=ts)
+        elif not st.get("direction_confirm") and u.get("purpose") in parsed["items"] and u["purpose"]["id"] == i["id"]:
+            i.update(status="用户已确认", quote=u["quote"], verified_ts=u["ts"])
+    lack = [i for i in user_items if not L.item_ok(root, st, i)]
     if lack:
-        die("这些决定性的项要由用户决定，还没有用户原话：%s。请把它们集中问用户（带选项和推荐），得到回复后用 qflow confirm --quote；用户之前已经说清的，用 qflow item verify <编号> --quote 引用那句原话。" % names(lack))
+        die("请逐项登记已答内容，未答的仍待确认：%s。用 qflow item verify <编号> --quote 原话，已说清的不用再问。" % names(lack))
     if st.get("baseline"):
         diffs = L.diff_fingerprints(root, st)
         if diffs:
@@ -377,21 +420,22 @@ def cmd_change(root, a):
     if a.quote:
         L.verify_quote(root, a.quote, st["last_transition"])
     reset, need = L.sync_items(st, parsed["items"], approved=bool(a.quote))
-    for iid in a.recheck or []:
-        it = next((i for i in st["items"] if i["id"] == iid), None)
-        if not it:
-            die("没有关键项 %s。" % iid)
-        it["status"] = "待验证"
-        it.pop("evidence", None)
-        it.pop("quote", None)
-        reset.append(iid)
-    L.mark_steps_recheck(st, reset)
+    if a.recheck:
+        missing = set(a.recheck) - {i["id"] for i in st["items"]}
+        if missing:
+            die("没有关键项 %s。" % "、".join(sorted(missing)))
+        reset = L.mark_steps_recheck(st, reset + a.recheck)
     changed = L.direction_signature(parsed) != st.get("direction_sig")
+    if a.replace and not a.light:
+        die("--replace 只用于 --light，替换前请先登记。")
     if a.light:
-        if changed or reset or a.reconfirm or need:
-            die("这次改动涉及目标、范围、成功标准或决定性的项，不能按小改动处理。去掉 --light，按正常变更走。")
-        base = [c for c in L.checks_valid(root, st) if c.get("verdict") in ("通过", "用户裁定通过")]
-        st["light_pending"] = {"note": a.note, "ts": L.now(), "check_ts": base[-1]["ts"] if base else None, "fingerprints": dict(st.get("fingerprints", {}))}
+        if changed or reset or a.reconfirm or need or st.get("checklist") != parsed["checklist"]:
+            die("这次改动涉及目标、范围、成功标准、步骤或关键项，请用普通变更。")
+        if not a.replace:
+            print("没有指定替换位置和原文，本次按普通变更处理，交付前需要重新检查。")
+            a.light = False
+        else:
+            st["light_pending"] = plan_replacement(root, st, a)
     st["req_version"] += 1
     st["changes"].append({"version": st["req_version"], "ts": L.now(), "note": a.note, "reconfirm": bool(a.reconfirm or changed), "recheck": reset, "approved": need, "quote": a.quote})
     L.apply_parsed(st, parsed)
@@ -405,7 +449,7 @@ def cmd_change(root, a):
             transition(st, "执行中", "变更：%s" % a.note)
         msg = "确认页已升到 v%d，继续执行。" % st["req_version"]
         if a.light:
-            msg += "已按小改动登记：改完后自己核对“这一处改对了、别处没动”，把差异存进 evidence/，再运行 qflow state 待关闭。之前的验证和检查结论继续有效，不用再调检查员。"
+            msg += "已登记小改动。只做指定替换，运行 qflow state 待关闭 核对实际差异，完全一致才沿用原检查。"
     if st.get("light_pending") is not None and not a.light:
         st.pop("light_pending", None)
     L.save_task(root, st)
@@ -430,7 +474,12 @@ def cmd_item(root, a):
     if it["level"] != L.DECISIVE:
         die("%s 不是决定性的项，不需要单独验证。" % a.id)
     created = it.get("created", st["created"])
+    previous = (it.get("evidence"), it.get("quote"))
     if a.action == "verify":
+        if it["type"] == "中间成果":
+            upstream = [i for i in L.pending_decisive(root, st, {a.id}) if i["id"] != a.id]
+            if upstream:
+                die("请先核对中间成果所依据的 %s。" % names(upstream))
         if a.evidence:
             if it["verifier"] == "用户":
                 die("%s 的答案在用户那里，要用用户原话确认（--quote），不能自己核对。" % a.id)
@@ -445,7 +494,13 @@ def cmd_item(root, a):
             if used:
                 print("提醒：这份证据也用于 %s，请确认它确实分别支持这几项。" % "、".join(used))
         elif a.quote:
-            ts = L.verify_quote(root, a.quote, 0, short_after=max(created, page_since(st) if st["status"] == "待确认" else created))
+            since = max(created, page_since(st) if st["status"] == "待确认" else created)
+            # 先确认用途再填表时，允许明示将那次短答绑定到任务用途 K1。
+            u = st.get("understood") or {}
+            if (a.id == "K1" and it["type"] == "理解" and not st.get("direction_confirm")
+                    and a.quote == u.get("quote") and not u.get("purpose")):
+                since = st["created"]
+            ts = decision_time(root, a.quote, 0, short_after=since)
             it.update(status="用户已确认", quote=a.quote, verified_ts=ts)
             it.pop("evidence", None)
             print("%s 已由用户确认。" % a.id)
@@ -459,13 +514,17 @@ def cmd_item(root, a):
     elif a.action == "recheck":
         if not a.reason:
             die("要写明原因（--reason）。")
-        it["status"] = "待验证"
-        it.pop("evidence", None)
-        it.pop("quote", None)
         L.mark_steps_recheck(st, [a.id])
         if st["status"] == "待关闭":
             transition(st, "执行中", "关键项 %s 要重新验证：%s" % (a.id, a.reason))
         print("%s 退回待验证。用到它的步骤已标为需复核。" % a.id)
+    if a.action != "recheck" and any(previous) and previous != (it.get("evidence"), it.get("quote")):
+        downstream = [k for s in st["steps"] if a.id in s["uses"] for k in s.get("outputs", [])]
+        if downstream:
+            reset = L.mark_steps_recheck(st, downstream)
+            if st["status"] == "待关闭":
+                transition(st, "执行中", "依据已变，重核中间成果")
+            print("依据已变，需重核 " + "、".join(reset))
     L.save_task(root, st)
 
 
@@ -502,7 +561,7 @@ def cmd_step(root, a):
     allowed = STEP_FLOW.get(step["status"], set())
     if a.status not in allowed:
         die("步骤不能从 %s 变为 %s。可选：%s" % (step["status"], a.status, "、".join(sorted(allowed))))
-    if a.status in ("进行中", "返工"):
+    if a.status in ("进行中", "返工", "待核验"):
         sync_from_sheet(root, st)
         pend = L.pending_decisive(root, st, set(step.get("uses", [])))
         if pend:
@@ -607,7 +666,7 @@ def cmd_check(root, a):
     if not a.report:
         pending = [c for c in st.get("captured", []) if not c.get("used")]
         if not pending:
-            die("没有待记录的检查报告。先调用独立检查员；它的报告会被自动保存，然后再运行 qflow check。")
+            die("没有待记录的检查报告。请先用 qflow status 查看是否已登记，再按需检查。")
         # 只认最新的一份，更早没记录的那些已经过时
         for c in pending[:-1]:
             c["used"] = True
@@ -631,7 +690,9 @@ def cmd_check(root, a):
     captured = next((c for c in st.get("captured", []) if os.path.realpath(c["path"]) == os.path.realpath(real) and c["hash"] == meta), None)
     if captured:
         if captured.get("used"):
-            die("这份报告已经记录过。请重新调用检查员。")
+            die("这份报告已经记录过。请用 qflow status 查看结果，不要重复登记。")
+        if captured.get("plan_changed") or captured.get("checklist") != L.checklist_key(L.read_sheet(root, st)):
+            die("检查时或检查后清单已变化，报告失效，请重新检查当前版本。")
         if ctype == "交付":
             if captured.get("tampered"):
                 die("这次检查期间成果被改动，报告作废，请重新检查。")
@@ -648,7 +709,7 @@ def cmd_check(root, a):
         st["checks"][-1]["report_hash"] = meta
         L.save_task(root, st)
         if verdict == "通过":
-            print("清单检查已记录：通过。下一步：qflow state 待确认，然后把确认页发给用户。")
+            print("清单检查已记录：通过。下一步：qflow state 待确认。已答的逐项登记，只问剩余事项。")
         else:
             n = checklist_fail_streak(st)
             print("清单检查已记录：%s。%s" % (verdict, ask_user_about_checklist(n) if n >= 2 else
@@ -656,6 +717,7 @@ def cmd_check(root, a):
         return
     if st["status"] != "待关闭":
         die("交付检查要先进入待关闭（qflow state 待关闭）。")
+    require_same_direction(root, st)
     decisive = [i for i in st["items"] if i["level"] == L.DECISIVE]
     missing = [i for i in decisive if i["id"] not in info["items"]]
     if verdict != "弃权" and missing:
@@ -674,6 +736,7 @@ def cmd_check(root, a):
 
 def record_check(root, st, ctype, verdict, source, rel):
     st["checks"].append({"type": ctype, "verdict": verdict, "source": source, "report": rel, "ts": L.now(), "req_version": st["req_version"], "outcome": L.outcome_digest(root, st), "items": L.items_digest(st)})
+    st["checks"][-1]["checklist"] = L.checklist_key(L.read_sheet(root, st))
 
 
 def needs_result_confirm(st):
@@ -683,16 +746,10 @@ def needs_result_confirm(st):
 def finish_overall(root, st, verdict, failed_items):
     if verdict == "不通过":
         transition(st, "执行中", "交付检查不通过")
-        for i in st["items"]:
-            if i["id"] in failed_items:
-                i["status"] = "待验证"
-                i.pop("evidence", None)
-                i.pop("quote", None)
-        for s in st["steps"]:
-            s["status"] = "不合格" if s["status"] in ("待核验", "通过") else s["status"]
-        print("交付检查不通过，已退回执行中。")
-        if failed_items:
-            print("这些决定性的项验证不成立，已退回待验证，要回到这一项重新验证，不要在下游打补丁：%s" % "、".join(sorted(failed_items)))
+        reset = L.mark_steps_recheck(st, failed_items, failed=True)
+        print("交付检查不通过，需要返工的步骤：%s。" % "、".join(s["id"] for s in st["steps"] if s["status"] == "不合格"))
+        if reset:
+            print("请重新验证 %s，再做用到它们的步骤。" % "、".join(reset))
     elif verdict == "弃权":
         print("检查员弃权：这部分需要人工判断。请交给用户，由用户裁定或同意标为未核验。")
     else:
@@ -772,6 +829,8 @@ def cmd_close(root, a):
     block_on_diffs(root, st)
     require_same_direction(root, st)
     require_items_verified(root, st, "关闭")
+    if not L.steps_ready(st):
+        die("仍有受影响的步骤需要复核。请用 qflow change 登记变化再复核。")
     if a.unverified:
         L.verify_quote(root, a.quote, st["last_transition"])
         if L.open_blockers(st):
@@ -826,7 +885,7 @@ def build_parser():
     s = sub.add_parser("state"); s.add_argument("target"); s.add_argument("--reason"); s.add_argument("--quote"); s.set_defaults(fn=cmd_state)
     s = sub.add_parser("item"); s.add_argument("action", choices=["list", "verify", "waive", "recheck"]); s.add_argument("id", nargs="?"); s.add_argument("--evidence"); s.add_argument("--quote"); s.add_argument("--reason"); s.set_defaults(fn=cmd_item)
     s = sub.add_parser("confirm"); s.add_argument("--quote"); s.add_argument("--review", action="store_true"); s.set_defaults(fn=cmd_confirm)
-    s = sub.add_parser("change"); s.add_argument("--note", required=True); s.add_argument("--reconfirm", action="store_true"); s.add_argument("--light", action="store_true"); s.add_argument("--quote"); s.add_argument("--recheck", nargs="*"); s.set_defaults(fn=cmd_change)
+    s = sub.add_parser("change"); s.add_argument("--note", required=True); s.add_argument("--reconfirm", action="store_true"); s.add_argument("--light", action="store_true"); s.add_argument("--replace", nargs=3, metavar=("文件", "原文", "新文")); s.add_argument("--quote"); s.add_argument("--recheck", nargs="*"); s.set_defaults(fn=cmd_change)
     s = sub.add_parser("step"); s.add_argument("id"); s.add_argument("status"); s.set_defaults(fn=cmd_step)
     s = sub.add_parser("issue"); s.add_argument("action", choices=["add", "route", "bounce"]); s.add_argument("--id"); s.add_argument("--level"); s.add_argument("--text"); s.add_argument("--disposition"); s.add_argument("--quote"); s.set_defaults(fn=cmd_issue)
     s = sub.add_parser("check"); s.add_argument("--report"); s.add_argument("--quote"); s.add_argument("--user-ruling", action="store_true"); s.add_argument("--issues", nargs="*"); s.set_defaults(fn=cmd_check)

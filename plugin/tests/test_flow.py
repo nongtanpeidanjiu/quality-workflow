@@ -1001,7 +1001,9 @@ class V031(Base):
         self.assertIn("K4", out)
         self.assertNotIn("K1", out)
         self.say("写给 Windows 用户")
-        self.q("confirm", "--quote", "写给 Windows 用户")
+        self.q("confirm", "--quote", "写给 Windows 用户", ok=False)
+        self.q("item", "verify", "K4", "--quote", "写给 Windows 用户")
+        self.q("confirm")
 
     def test_reconfirm_after_change_needs_new_reply(self):
         self.to_executing()
@@ -1037,7 +1039,8 @@ class V031(Base):
     def test_light_change_keeps_check_valid(self):
         self.to_closing()
         self.q("check", "--report", self.report())
-        out = self.q("change", "--note", "把一处措辞改得更顺", "--light")
+        out = self.q("change", "--note", "把一处措辞改得更顺", "--light",
+                     "--replace", "docs/guide.md", "内容", "内容，措辞改过")
         self.assertIn("小改动", out)
         self.do_write("docs/guide.md", "内容，措辞改过")
         self.q("state", "待关闭")
@@ -1330,6 +1333,203 @@ class Stuck043(Base):
         reason = verdict["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("qflow status", reason)
         self.assertIn("不必在确认前", reason)
+
+
+class FocusedChecks(Base):
+    """同一份任务单，模拟用户原话、已有证据和检查报告。"""
+
+    def test_no_bulk_consent_or_late_purpose(self):
+        self.start(listcheck=False)
+        self.write_sheet(GOOD.replace("## 需要用户确认", (
+            "| K4 | 交货方式 | 方法 | 总价错 | 决定性 | 用户 | 用户选择 |\n"
+            "| K5 | 采购件数 | 输入 | 箱数错 | 决定性 | 用户 | 用户指定 |\n"
+            "| K6 | 还要对外发布 | 理解 | 越权 | 决定性 | 用户 | 单独确认 |\n"
+            "## 需要用户确认")))
+        self.q("check", "--report", self.report(ctype="清单"))
+        self.q("state", "待确认")
+        self.say("采购120件。送货还是自提还没定。")
+        self.q("confirm", "--quote", "采购120件。送货还是自提还没定。", ok=False)
+        self.q("confirm", "--quote", "采购120件。", ok=False)
+        self.q("item", "verify", "K5", "--quote", "采购120件。")
+        self.assertIn("K4", self.q("confirm", ok=False))
+        self.say("送货到仓库。")
+        self.q("item", "verify", "K4", "--quote", "送货到仓库。")
+        self.assertIn("K6", self.q("confirm", ok=False))
+        self.assertEqual(self.state()["status"], "待确认")
+
+    def test_question_is_not_approval(self):
+        self.start(understand=False)
+        self.say("为什么用2026版？")
+        self.q("understand", "--text", RESTATE, "--quote", "为什么用2026版？", ok=False)
+        self.assertIsNone(self.state()["understood"])
+
+    def test_short_reply_can_be_explicitly_bound_after_writing_sheet(self):
+        self.q("start", "--title", "guide")
+        self.say("对")
+        self.q("understand", "--text", RESTATE, "--quote", "对")
+        self.write_sheet()
+        self.q("check", "--report", self.report(ctype="清单"))
+        self.q("state", "待确认")
+        self.q("confirm", ok=False)
+        self.q("item", "verify", "K1", "--quote", "对")
+        self.q("confirm")
+
+    def test_checklist_changed_after_capture(self):
+        self.start(listcheck=False)
+        report = self.report(ctype="清单")
+        self.write_sheet(GOOD.replace("对照官方安装文档核对", "实际安装"))
+        self.q("check", "--report", report, ok=False)
+
+    def test_checklist_changed_after_registration(self):
+        self.start()
+        self.write_sheet(GOOD.replace("对照官方安装文档核对", "实际安装"))
+        self.assertIn("清单", self.q("state", "待确认", ok=False))
+        self.q("check", "--report", self.report(ctype="清单"))
+        self.q("state", "待确认")
+
+    def test_method_and_verifier_invalidate_evidence(self):
+        self.to_executing()
+        doc = GOOD.replace("对照官方安装文档核对", "实际安装")
+        self.write_sheet(doc)
+        self.q("change", "--note", "改方法")
+        self.assertIn("K2", self.q("step", "S1", "进行中", ok=False))
+        self.verify("K2", "new.md")
+        self.write_sheet(doc.replace("智能体 | 实际安装", "用户 | 实际安装"))
+        self.q("change", "--note", "由用户核对")
+        self.assertIn("K2", self.q("step", "S1", "进行中", ok=False))
+        self.assertNotIn("evidence", self.state()["items"][1])
+
+    def test_silent_edit_after_delivery(self):
+        self.to_closing()
+        self.q("check", "--report", self.report())
+        self.write_sheet(GOOD.replace("对照官方安装文档核对", "改为上机核对"))
+        self.q("close", ok=False)
+
+    def price_file(self):
+        self.to_executing()
+        self.q("step", "S1", "进行中")
+        self.do_write("docs/a.md", "甲的说明\n价格 199 元。可申请退货。")
+        self.q("step", "S1", "待核验")
+        self.q("state", "待关闭")
+        self.q("check", "--report", self.report())
+
+    def title_only(self):
+        self.q("change", "--light", "--note", "改标题", "--replace", "docs/a.md", "甲的说明", "甲的价格说明")
+
+    def test_unplanned_price_and_negation_then_exact_repair(self):
+        self.price_file()
+        self.title_only()
+        for wrong in ("价格 299 元。可申请退货。", "价格 199 元。不可申请退货。"):
+            self.do_write("docs/a.md", "甲的价格说明\n" + wrong)
+            self.assertIn("指定替换", self.q("state", "待关闭", ok=False))
+            self.q("close", ok=False)
+        self.do_write("docs/a.md", "甲的价格说明\n价格 199 元。可申请退货。")
+        self.q("state", "待关闭")
+        self.q("close")
+        self.assertTrue(self.state()["checks"][-1]["carried"])
+
+    def test_reject_price_or_negative_as_light(self):
+        self.price_file()
+        for old, new in (("199", "299"), ("可申请", "不可申请"), ("。", "！")):
+            self.q("change", "--light", "--note", "改标题", "--replace", "docs/a.md", old, new, ok=False)
+
+    def test_wrong_file_is_not_light(self):
+        self.price_file()
+        self.title_only()
+        self.do_write("docs/a.md", "甲的价格说明\n价格 199 元。可申请退货。")
+        self.do_write("docs/b.md", "意外新增")
+        self.q("state", "待关闭", ok=False)
+        self.q("change", "--note", "改为普通变更")
+        self.q("state", "待关闭")
+        self.q("close", ok=False)
+
+    def test_unspecified_light_edit_needs_review(self):
+        self.price_file()
+        self.q("change", "--light", "--note", "改标题")
+        self.do_write("docs/a.md", "甲的价格说明\n价格 299 元。可申请退货。")
+        self.q("state", "待关闭")
+        self.q("close", ok=False)
+
+    def linked_task(self):
+        self.start(listcheck=False)
+        sheet = GOOD.replace("## 需要用户确认", (
+            "| K4 | 乙价 | 输入 | 乙错 | 决定性 | 智能体 | 核对乙报价 |\n"
+            "| K5 | 甲测算表 | 中间成果 | 合计错 | 决定性 | 智能体 | 复算 |\n"
+            "## 需要用户确认")).replace("| guide.md | 步骤能跑通 |", (
+            "| 甲测算表（K5） | 核对甲价 |\n"
+            "| S2 | 乙 | K1、K4 | b.md | 核对乙价 |\n"
+            "| S3 | 汇总 | K5、K4 | c.md | 核对总数 |"))
+        self.write_sheet(sheet)
+        self.q("check", "--report", self.report(ctype="清单"))
+        self.q("state", "待确认")
+        self.q("confirm")
+        self.verify("K2")
+        self.verify("K4")
+        for sid in ("S1", "S2", "S3"):
+            self.q("step", sid, "进行中")
+            self.q("step", sid, "待核验")
+            if sid == "S1":
+                self.verify("K5")
+        self.q("state", "待关闭")
+
+    def test_reject_only_affected_and_downstream(self):
+        self.linked_task()
+        self.q("check", "--report", self.report("不通过", items={"K2": "不成立"}))
+        self.assertEqual([s["status"] for s in self.state()["steps"]], ["不合格", "待核验", "不合格"])
+        self.verify("K2", "new.md")
+        self.assertIn("K5", self.q("step", "S3", "返工", ok=False))
+        self.q("step", "S1", "返工")
+        self.q("step", "S1", "待核验")
+        self.verify("K5", "total.md")
+        self.q("step", "S3", "返工")
+        self.q("step", "S3", "待核验")
+        self.q("state", "待关闭")
+        self.q("check", "--report", self.report())
+        self.q("close")
+
+    def test_recheck_propagates_without_manual_list(self):
+        self.linked_task()
+        self.q("item", "recheck", "K2", "--reason", "变更")
+        self.assertEqual([s["status"] for s in self.state()["steps"]], ["需复核", "待核验", "需复核"])
+        self.verify("K2", "updated.md")
+        self.assertIn("K5", self.q("step", "S3", "进行中", ok=False))
+
+    def test_changed_proof_invalidates_only_its_outputs(self):
+        self.linked_task()
+        self.verify("K2", "price-v2.md")
+        self.assertEqual([s["status"] for s in self.state()["steps"]], ["需复核", "待核验", "需复核"])
+        self.assertIn("K5", self.q("step", "S3", "进行中", ok=False))
+        ctx = self.hook("SessionStart", source="compact")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("S1（需复核）", ctx)
+
+    def test_cannot_reuse_total_if_source_file_changed(self):
+        self.linked_task()
+        self.q("change", "--note", "继续核对")
+        self.evidence("k2.md", "更换甲的价格")
+        self.assertIn("K2", self.q("step", "S3", "进行中", ok=False))
+        self.assertIn("K2", self.q("item", "verify", "K5", "--evidence", self.evidence("k5-v2.md"), ok=False))
+
+    def test_revision_during_check_is_not_accepted(self):
+        self.start(listcheck=False)
+        self.hook("SubagentStart", agent_type="quality-workflow:independent-checker")
+        self.write_sheet(GOOD.replace("对照官方安装文档核对", "实际安装"))
+        self.hook("SubagentStop", agent_type="quality-workflow:independent-checker",
+                  last_assistant_message="类型：清单\n结论：通过\n")
+        self.q("check", ok=False)
+
+    def test_newer_failure_supersedes_pass(self):
+        self.to_closing()
+        self.q("check", "--report", self.report())
+        self.q("check", "--report", self.report("不通过"))
+        self.q("step", "S1", "返工")
+        self.q("step", "S1", "待核验")
+        self.q("state", "待关闭")
+        self.q("close", ok=False)
+
+    def test_unknown_failure_rechecks_all(self):
+        self.linked_task()
+        self.q("check", "--report", self.report("不通过"))
+        self.assertEqual([s["status"] for s in self.state()["steps"]], ["不合格"] * 3)
 
 
 class Stuck044(Base):
