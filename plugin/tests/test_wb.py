@@ -91,6 +91,23 @@ class WB(unittest.TestCase):
         self.assertIsNone(self.decision(self.hook("PreToolUse", tool_name="Write", tool_input={"file_path": os.path.join(self.root, "docs/a.md")})))
         self.assertEqual(self.decision(self.hook("PreToolUse", tool_name="Write", tool_input={"file_path": os.path.join(self.root, "src.py")})), "deny")
 
+    def test_desktop_output_through_node(self):
+        quote = "请把排版结果放到桌面"
+        self.say(quote)
+        self.qflow("start", "--title", "排版", "--request", quote)
+        with open(os.path.join(self.tdir(), "任务单.md"), "w", encoding="utf-8") as f:
+            f.write(GOOD)
+        self.understand()
+        self.list_check()
+        self.qflow("state", "待确认")
+        self.qflow("confirm")
+        src = os.path.join(self.tdir(), "drafts", "封皮.docx")
+        with open(src, "wb") as f:
+            f.write(b"sample")
+        self.qflow("output", "~/Desktop", src, "--quote", quote)
+        with open(os.path.join(self.home, "Desktop", "封皮.docx"), "rb") as f:
+            self.assertEqual(f.read(), b"sample")
+
     def test_internal_continuation_not_recorded_as_user(self):
         self.qflow("start", "--title", "guide")
         with open(os.path.join(self.tdir(), "任务单.md"), "w", encoding="utf-8") as f:

@@ -751,6 +751,181 @@ class Paths(Base):
         self.assertIn("任务状态：执行中", text)
 
 
+class OutsideOutput(Base):
+    def setUp(self):
+        super().setUp()
+        # 模拟桌面、工作区和临时目录互相独立，不碰真实用户的文件。
+        self.env.update(HOME=self.home, USERPROFILE=self.home)
+        self.out = os.path.join(self.home, "Desktop", "排版 输出")
+        self.quote = "请把文件放在桌面的「排版 输出」文件夹"
+        self.env["TMPDIR"] = os.path.join(self.home, "tmp")
+        os.mkdir(self.env["TMPDIR"])
+
+    def sample(self, name="封皮.docx", data=b"docx"):
+        path = os.path.join(self.tdir(), "drafts", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def output(self, *files, ok=True):
+        return self.q("output", self.out, *files, "--quote", self.quote, ok=ok)
+
+    def test_desktop_create_batch_and_originals(self):
+        self.say(self.quote)
+        self.to_executing()
+        self.output()
+        self.assertTrue(os.path.isdir(self.out))
+        old = os.path.join(self.out, "封皮.docx")
+        with open(old, "wb") as f:
+            f.write(b"original")
+        self.output(self.sample(), self.sample("子表.xlsx", b"xlsx"))
+        with open(old, "rb") as f:
+            self.assertEqual(f.read(), b"original")
+        for name, data in [("封皮 (2).docx", b"docx"), ("子表.xlsx", b"xlsx")]:
+            with open(os.path.join(self.out, name), "rb") as f:
+                self.assertEqual(f.read(), data)
+        self.assertEqual(self.decision(self.pre_write(old)), "deny")
+        self.assertEqual(self.decision(self.pre_bash('rm "%s"' % old)), "deny")
+        self.assertIn("没有未记录", self.q("fingerprint", "scan"))
+        self.finish()
+        self.q("close")
+
+    def finish(self):
+        self.q("step", "S1", "进行中")
+        self.q("step", "S1", "待核验")
+        self.q("state", "待关闭")
+        self.q("check", "--report", self.report())
+
+    def test_directory_uses_full_path_and_tracks_changes(self):
+        self.quote = "输出到 " + self.out
+        self.to_executing()
+        self.say(self.quote)
+        self.sample("成品/附件/甲.pdf")
+        self.output(os.path.join(self.tdir(), "drafts", "成品"))
+        dest = os.path.join(self.out, "附件", "甲.pdf")
+        self.assertTrue(os.path.isfile(dest))
+        self.finish()
+        self.output(self.sample(), ok=False)
+        with open(dest, "wb") as f:
+            f.write(b"user")
+        self.assertIn("甲.pdf", self.q("close", ok=False))
+        self.assertIn("交付检查有效：否", self.q("status"))
+
+    def test_requires_permission_and_exact_destination(self):
+        self.to_executing()
+        self.output(ok=False)
+        self.say("可以，就这样做")
+        self.q("output", self.out, "--quote", "可以，就这样做", ok=False)
+        self.say(self.quote)
+        for path in [self.out + "2", os.path.dirname(self.out), self.home, self.root,
+                     os.path.join(self.out, "..", "别处"), "../排版 输出"]:
+            self.q("output", path, "--quote", self.quote, ok=False)
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(self.decision(self.pre_write(os.path.join(self.home, "unrelated"))), "deny")
+
+    def test_before_execution_and_negative_reply(self):
+        self.say(self.quote)
+        self.start()
+        self.output(ok=False)
+        self.q("state", "待确认")
+        self.output(ok=False)
+        self.q("confirm")
+        refusal = "不要输出到 " + self.out
+        self.say(refusal)
+        self.q("output", self.out, "--quote", refusal, ok=False)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_no_symlink_escape_or_forbidden_path(self):
+        self.to_executing()
+        self.say(self.quote)
+        self.sample("成果/附件/甲.pdf")
+        batch = os.path.join(self.tdir(), "drafts", "成果")
+        os.makedirs(self.out)
+        link = os.path.join(self.out, "附件")
+        os.symlink(self.root, link)
+        self.output(batch, ok=False)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "甲.pdf")))
+        os.unlink(link)
+        os.rmdir(self.out)
+        os.symlink(self.root, self.out)
+        self.output(batch, ok=False)
+        os.unlink(self.out)
+        with open(os.path.join(self.root, ".flow", "config.json"), "w") as f:
+            json.dump({"forbidden_paths": [self.out]}, f)
+        self.output(batch, ok=False)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_only_finished_material_and_no_link_source(self):
+        self.to_executing()
+        self.say(self.quote)
+        self.output(os.path.join(self.tdir(), "state.json"), ok=False)
+        self.output(os.path.join(self.root, "src", "app.py"), ok=False)
+        link = os.path.join(self.tdir(), "drafts", "文件")
+        os.symlink(os.path.join(self.root, "src", "app.py"), link)
+        self.output(link, ok=False)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "文件")))
+
+
+    def test_real_request_and_multiple_outputs(self):
+        self.quote = "在桌面新建一个叫「排版 输出」的文件夹，原件不要动。"
+        self.say(self.quote)
+        self.to_executing()
+        self.output(self.sample())
+        self.output(self.sample())
+        self.assertEqual(len(self.state()["outputs"]), 2)
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "封皮 (2).docx")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Desktop", "原件")))
+        self.q("output", os.path.join(self.home, "Desktop", "原件"), "--quote", self.quote, ok=False)
+
+    def test_protect_history_and_quoted_paths_with_spaces(self):
+        self.say(self.quote)
+        self.say("现在做另一份指南")
+        self.to_executing()
+        self.output(ok=False)
+        self.assertFalse(os.path.exists(self.out))
+        self.quote = "把结果放在 " + self.out
+        self.say(self.quote)
+        self.q("output", self.out.replace(" ", ""), "--quote", self.quote.replace(" ", ""), ok=False)
+        self.q("output", self.out.rsplit(" ", 1)[0], "--quote", self.quote, ok=False)
+        self.output(self.sample())
+        self.assertTrue(os.path.exists(self.out))
+
+    def test_output_only_one_direct_request(self):
+        self.say(self.quote)
+        self.q("direct", "--restate", "把成品另存到桌面", "--items", "无", "--quote", self.quote)
+        self.output("src/app.py")
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "app.py")))
+        self.say("接下来做一件其他事")
+        self.output("src/app.py", ok=False)
+        self.assertEqual(os.listdir(self.out), ["app.py"])
+
+    def test_user_decides_after_output_change(self):
+        self.to_executing()
+        self.say(self.quote)
+        self.output(self.sample())
+        dest = os.path.join(self.out, "封皮.docx")
+        os.remove(dest)
+        self.assertIn("封皮.docx", self.q("fingerprint", "scan"))
+        self.q("fingerprint", "accept", "--all-pending", "--source", "own", "--reason", "删除", ok=False)
+        self.say("是我移走了这份文件")
+        self.q("fingerprint", "accept", dest, "--source", "user", "--reason", "移走", "--quote", "是我移走了这份文件")
+        self.assertIn("没有未记录", self.q("fingerprint", "scan"))
+
+    def test_output_rules_can_be_listed_in_sheet(self):
+        self.say(self.quote)
+        self.start()
+        self.write_sheet(GOOD.replace("- docs/\n", "- `%s/`\n" % self.out)
+                         .replace("- docs/private/\n", "- `%s/private/`\n" % self.out))
+        self.q("state", "待确认")
+        self.q("confirm")
+        self.output(self.sample("成果/说明.txt"))
+        self.sample("成果/private/文件.txt")
+        self.output(os.path.join(self.tdir(), "drafts", "成果"), ok=False)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "private")))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "说明 (2).txt")))
+
+
 class KeyItems(Base):
     def test_list_check_required_before_confirm_page(self):
         self.start(listcheck=False)

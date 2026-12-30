@@ -7,6 +7,8 @@ import re
 import shutil
 import sys
 import time
+import unicodedata
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flowlib import *  # noqa: F401,F403
@@ -67,6 +69,7 @@ def cmd_start(root, a):
     t = L.now()
     st = {
         "id": tid, "title": a.title or "", "status": "澄清中", "created": t, "last_transition": t,
+        "output_since": (L.read_json(L.direct_path(root, "prompt")) or {}).get("ts", t),
         "items": [], "req_version": 1, "request": a.request or "",
         "scope": {"allowed": [], "forbidden": [], "no_file_output": False}, "inject": {},
         "understood": None, "direction_confirm": None, "result_confirm": None, "review": False, "steps": [], "issues": [], "fingerprints": {},
@@ -155,6 +158,8 @@ def cmd_status(root, a):
     uncaptured = [c["path"] for c in st.get("captured", []) if not c.get("used")]
     if uncaptured:
         print("待记录的检查报告：" + "、".join(uncaptured))
+    if st.get("outputs"):
+        print("项目外另存文件：%s" % "、".join(st["outputs"]))
     if st.get("unverified") or st.get("stop_cap_hit"):
         print("注意：任务目前未核验。")
 
@@ -766,6 +771,141 @@ def finish_overall(root, st, verdict, failed_items):
     L.save_task(root, st)
 
 
+OUTPUT_NEGATIVE = re.compile(r"不要|不许|禁止|别放|别存|不同意|不能|不准|不得|别在|别把|[?？]")
+
+
+def output_location(path, quote):
+    """只认原话中的完整路径或常用个人目录。不从“可以”推断电脑上的任意位置。"""
+    dest = Path(path).expanduser()
+    if not dest.is_absolute() or ".." in dest.parts or dest == dest.parent:
+        die("请使用用户指定目录的绝对路径，不能包含上级跳转。")
+    text = unicodedata.normalize("NFC", quote).replace("\\", "/")
+    names = [dest.as_posix()]
+    if Path.home() in dest.parents:
+        rel = dest.relative_to(Path.home())
+        names.append("~/" + rel.as_posix())
+        alias = {"Desktop": "桌面", "Documents": "文档", "Downloads": "下载"}.get(rel.parts[0])
+        if alias:
+            names.append("/".join((alias,) + rel.parts[1:]))
+            if len(rel.parts) == 2:
+                names.append(alias + "的" + rel.name)
+    # 保留路径里的标点、空格；仅去掉包在位置名称外的引号。
+    marks = re.escape(L.QUOTE_MARKS)
+    for name in names:
+        target = re.escape(unicodedata.normalize("NFC", name))
+        pattern = r"(?<![a-zA-Z0-9./_~-])" + target + r"/?[" + marks + r"]?(?=$|[，。！、,;；\n])"
+        for m in re.finditer(pattern, text.strip()):
+            clause = re.split(r"[，。！、,;；\n]", text.strip()[:m.start()])[-1]
+            if not OUTPUT_NEGATIVE.search(clause):
+                return dest
+    # “在桌面新建一个叫甲的文件夹”与“桌面/甲”指向同一位置。
+    text = text.translate({ord(c): None for c in L.QUOTE_MARKS})
+    text = re.sub(r"(桌面|文档|下载)上?(?:新建|创建|建)(?:一个|个)?(?:名为|叫做|叫)?\s*", r"\1/", text)
+    suffix = r"/?(?:的?文件夹|的?目录|里面|里|上)?$"
+    for part in re.split(r"[，。！、,;；\n]", text):
+        if OUTPUT_NEGATIVE.search(part):
+            continue
+        for name in names:
+            if "/" in name and name.startswith(("/", "~")):
+                continue
+            pattern = r"(?<![a-zA-Z0-9./_~-])" + re.escape(unicodedata.normalize("NFC", name)) + suffix
+            if re.search(pattern, part.strip()):
+                return dest
+    die("目标目录与用户指定的位置不匹配。请引用含完整路径或桌面等位置的原话，不用重复提问。")
+
+
+def output_sources(root, st, sources):
+    """只把选定的成品复制出去。传文件夹时保留内部层级，不跟随链接。"""
+    drafts = Path(L.task_dir(root, st["id"]), "drafts") if st else None
+    for value in sources:
+        src = Path(value).expanduser().absolute()
+        if src.resolve() != src or not (Path(root) in src.parents or (drafts and drafts in src.parents)):
+            die("请选项目内的成品文件或子目录，不能通过链接或路径跳转选取。")
+        for file in ([src] if not src.is_dir() else sorted(src.rglob("*"))):
+            if file.resolve() != file:
+                die("输出源不能包含链接或路径跳转。")
+            if file.is_dir():
+                continue
+            rel, _ = L.rel_to(root, str(file))
+            in_project = rel and L.SKIP_DIRS.isdisjoint(rel.split("/")) and (not st or L.in_scope(st, rel, root))
+            if not file.is_file() or not ((drafts and drafts in file.parents) or in_project):
+                die("只能输出本次任务 drafts/ 或允许范围内的成品文件。")
+            yield file, Path(file.name) if file == src else file.relative_to(src)
+
+
+def cmd_output(root, a):
+    """把工作副本另存到用户指定的位置。普通编辑、删除和移动不因此获得额外权限。"""
+    st, err = L.resolve_task(root, getattr(a, "task", None))
+    if err:
+        die(err)
+    if st:
+        if st["status"] != "执行中" or st["scope"].get("no_file_output"):
+            die("只有已确认且执行中的文件任务才能输出。")
+        require_same_direction(root, st)
+        if st.get("light_pending"):
+            die("指定的单处文字替换不包含另存文件。请先做普通变更。")
+        since = st.get("output_since", st["created"] - L.RECENT_MAX_AGE)
+    else:
+        direct = L.direct_declared(root)
+        if not direct or not L.quote_matches(a.quote, direct["quote"]):
+            die("请先建档或用 qflow direct 声明这次任务，并引用用户指定位置的原话。")
+        since = (L.read_json(L.direct_path(root, "prompt")) or {}).get("ts", 0)
+    if not L.find_user_quote(root, a.quote, after=since, literal=True):
+        die("没有找到本次任务中用户指定位置的原话，请完整引用并保留路径中的空格。")
+    cfg = L.load_config(root)
+    protected = (cfg.get("forbidden_paths") or []) + (cfg.get("high_risk_paths") or [])
+    if st:
+        protected += st["scope"]["forbidden"]
+
+    protected = [os.path.expanduser(p).replace(os.sep, "/").rstrip("/") for p in protected]
+
+    def check(path):
+        if (path.resolve() != path or Path(root) in (path, *path.parents) or L.FLOW_DIRNAME in path.parts
+                or Path(L.flow_root(root)) in (path, *path.parents)):
+            die("不能通过链接输出或写入项目及流程目录。")
+        if L.matches_any(path.as_posix(), protected):
+            die("输出位置属于受保护范围：%s" % path)
+
+    made = {}
+    created = False
+    try:
+        out = output_location(a.directory, a.quote)
+        check(out)
+        files = list(output_sources(root, st, a.files))
+        if a.files and not files:
+            die("没有找到要输出的成品文件。")
+        for _, rel in files:
+            check(out / rel)
+        out.mkdir(parents=True, exist_ok=True)
+        created = True
+        for src, rel in files:
+            dest = out / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            n = 1
+            while True:
+                check(dest)
+                try:
+                    with src.open("rb") as f, dest.open("xb") as target:
+                        shutil.copyfileobj(f, target)
+                    break
+                except FileExistsError:
+                    n += 1
+                    dest = dest.with_name("%s (%d)%s" % (rel.stem, n, rel.suffix))
+            digest = L.sha(str(dest))
+            if digest != L.sha(str(src)):
+                die("输出内容与来源不符，请核对：%s" % dest)
+            made[str(dest)] = digest
+            print("已另存：%s" % dest)
+    except (OSError, RuntimeError) as e:
+        die("输出未完成，请核对已写出的文件和目录权限。%s" % e)
+    finally:
+        if st and created:
+            st.setdefault("outputs", {}).update(made)
+            st.setdefault("output_history", []).append({"directory": str(out), "quote": a.quote, "count": len(made)})
+            L.save_task(root, st)
+    print("输出目录：%s。新增 %d 个文件，已有文件保留。" % (out, len(made)))
+
+
 def cmd_fingerprint(root, a):
     st = get_task(root, a)
     if a.action == "scan":
@@ -797,21 +937,29 @@ def cmd_fingerprint(root, a):
         else:
             if not a.path:
                 die("要写明路径，或用 --all-pending。")
-            rel, _ = L.rel_to(root, a.path)
+            rel, real = L.rel_to(root, a.path)
             if rel is None:
-                die("路径不在项目内。")
+                if real not in st.get("outputs", {}):
+                    die("路径不在项目内，也不是本任务另存的文件。")
+                rel = real
             targets = [k for k in sorted(diffs) if k == rel or k.startswith(rel.rstrip("/") + "/")]
         if not targets:
             die("这个路径没有未记录的差异。")
-        outside = [t for t in targets if not L.in_scope(st, t, root)]
+        outside = [t for t in targets if os.path.isabs(t) or not L.in_scope(st, t, root)]
         if a.source == "own" and outside:
             die("这些改动超出了已确认的范围：%s。立即停止并告诉用户：能用基线恢复就恢复；用户同意保留时，用 --source user 和用户原话记录。" % "、".join(outside))
         if a.source != "own":
             times = [st.get("pending_diffs", {}).get(t, {}).get("ts", st["last_transition"]) for t in targets]
             L.verify_quote(root, a.quote, min(times))
         current = L.scan_project(root)
+        external = L.output_hashes(st)
         for t in targets:
-            if t in current:
+            if t in st.get("outputs", {}):
+                if external.get(t):
+                    st["outputs"][t] = external[t]
+                else:
+                    del st["outputs"][t]
+            elif t in current:
                 st["fingerprints"][t] = current[t]
             else:
                 st["fingerprints"].pop(t, None)
@@ -889,6 +1037,11 @@ def build_parser():
     s = sub.add_parser("step"); s.add_argument("id"); s.add_argument("status"); s.set_defaults(fn=cmd_step)
     s = sub.add_parser("issue"); s.add_argument("action", choices=["add", "route", "bounce"]); s.add_argument("--id"); s.add_argument("--level"); s.add_argument("--text"); s.add_argument("--disposition"); s.add_argument("--quote"); s.set_defaults(fn=cmd_issue)
     s = sub.add_parser("check"); s.add_argument("--report"); s.add_argument("--quote"); s.add_argument("--user-ruling", action="store_true"); s.add_argument("--issues", nargs="*"); s.set_defaults(fn=cmd_check)
+    s = sub.add_parser("output", help="在用户指定的项目外目录另存成品，不覆盖已有文件")
+    s.add_argument("directory")
+    s.add_argument("files", nargs="*")
+    s.add_argument("--quote", required=True)
+    s.set_defaults(fn=cmd_output)
     s = sub.add_parser("fingerprint"); s.add_argument("action", choices=["scan", "accept", "snapshot"]); s.add_argument("path", nargs="?"); s.add_argument("--source"); s.add_argument("--reason"); s.add_argument("--quote"); s.add_argument("--all-pending", action="store_true"); s.set_defaults(fn=cmd_fingerprint)
     s = sub.add_parser("close"); s.add_argument("--quote"); s.add_argument("--unverified", action="store_true"); s.set_defaults(fn=cmd_close)
     return p

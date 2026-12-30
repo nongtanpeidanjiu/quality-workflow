@@ -151,6 +151,20 @@ class Adapter(Base):
         self.hook("SubagentStop", agent_id="a2", agent_type="default", last_assistant_message="类型：清单\n结论：通过\n")
         self.assertEqual(len(glob.glob(os.path.join(self.root, ".flow", "tasks", "*", "evidence", "check-*.md"))), 1)
 
+    def test_external_output_through_launcher(self):
+        quote = "把结果放到桌面/交付件"
+        self.env.update(USERPROFILE=self.home, QFLOW_NO_GUARD="1")
+        self.hook("UserPromptSubmit", prompt=quote)
+        with open(os.path.join(self.root, "报告.txt"), "wb") as f:
+            f.write(b"report")
+        code, msg = self.qflow("direct", "--restate", "把结果另存到桌面", "--items", "无", "--quote", quote)
+        self.assertEqual(code, 0, msg)
+        dest = os.path.join(self.home, "Desktop", "交付件")
+        for _ in range(2):
+            code, msg = self.qflow("output", dest, "报告.txt", "--quote", quote)
+            self.assertEqual(code, 0, msg)
+        self.assertCountEqual(os.listdir(dest), ["报告.txt", "报告 (2).txt"])
+
     def test_user_words_and_choices_are_logged(self):
         self.qflow("start", "--title", "guide", env=dict(self.env, QFLOW_NO_GUARD="1"))
         self.hook("UserPromptSubmit", prompt="分母用上季度的销量")

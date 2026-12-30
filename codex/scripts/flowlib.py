@@ -236,7 +236,7 @@ def direct_declared(root):
     return d if d.get("ts", 0) > last else None
 
 
-def find_user_quote(root, quote):
+def find_user_quote(root, quote, after=0, literal=False):
     """在任务记录和建档前的暂存里找用户原话。"""
     for path in (os.path.join(flow_root(root), "user-messages.jsonl"), recent_path(root)):
         try:
@@ -246,8 +246,13 @@ def find_user_quote(root, quote):
                         m = json.loads(line)
                     except ValueError:
                         continue
-                    if quote_matches(quote, m.get("text")):
-                        return m.get("ts")
+                    message = m.get("text") or ""
+                    if m.get("ts", 0) <= after or not quote_matches(quote, message):
+                        continue
+                    # 路径里的空格、全半角有意义，不能按普通回复的宽松规则认作同一地址。
+                    if literal and unicodedata.normalize("NFC", quote.strip()) not in unicodedata.normalize("NFC", message):
+                        continue
+                    return m.get("ts")
         except OSError:
             continue
     return None
@@ -399,8 +404,10 @@ def path_items(text, label):
         if not line.strip():
             continue
         m = re.match(r"^\s*[-*]\s+(.+?)\s*$", line)
-        item = m.group(1).strip().strip("`").strip() if m else None
-        if item is None or (item not in (NO_FILES, "无") and re.search(r"[\s（）()，,。；;：]", item)):
+        raw = m.group(1).strip() if m else ""
+        quoted = re.fullmatch(r"`([^`]+)`", raw)
+        item = (quoted.group(1) if quoted else raw).strip()
+        if not item or (not quoted and item not in (NO_FILES, "无") and re.search(r"[\s（）()，,。；;：]", item)):
             raise FlowError("“%s”每行只能写一个路径，如 - docs/guide.md，说明文字放到别处：%s" % (label, line.strip()))
         items.append(item)
     return items
@@ -640,7 +647,7 @@ def match_pattern(rel, pat):
 
 
 def localize_pattern(pat, root):
-    """任务单里写了项目内的绝对路径时，换成相对项目的路径再比对。项目外的保持原样（hook 会按“项目之外”拦下）。"""
+    """任务单里写了项目内的绝对路径时，换成相对项目的路径再比对。项目外路径只用于另存，不授予普通编辑权限。"""
     raw = (pat or "").strip()
     if not root or not os.path.isabs(os.path.expanduser(raw)):
         return pat
@@ -698,6 +705,17 @@ def scan_project(root):
     return out
 
 
+def output_hashes(st):
+    """只检查本任务实际另存的文件，不扫描外部目录，不跟随被替换的链接。"""
+    current = {}
+    for path in st.get("outputs", {}):
+        try:
+            current[path] = sha(path) if os.path.realpath(path) == path and os.path.isfile(path) else None
+        except OSError:
+            current[path] = None
+    return current
+
+
 def diff_fingerprints(root, st):
     rec = st.get("fingerprints", {})
     cur = scan_project(root)
@@ -708,6 +726,9 @@ def diff_fingerprints(root, st):
     for rel in rec:
         if rel not in cur:
             diffs[rel] = "删除"
+    for path, digest in output_hashes(st).items():
+        if digest != st["outputs"][path]:
+            diffs[path] = "改动" if digest else "缺失或无法读取"
     return diffs
 
 
@@ -719,6 +740,7 @@ def in_scope(st, rel, root=None):
 def outcome_digest(root, st):
     """检查结论绑定范围内的成果和快照；范围外差异由差异检查单独阻止。"""
     cur = {k: v for k, v in scan_project(root).items() if in_scope(st, k, root)}
+    cur.update(output_hashes(st))
     return text_hash(json.dumps([cur, st.get("snapshots", {})], sort_keys=True))
 
 
@@ -824,6 +846,8 @@ def record_text(root, st):
         lines.append("- 用户对复述的回复：%s（%s）" % (u["quote"], fmt_time(u["ts"])))
     if st.get("steps"):
         lines.append("- 步骤：" + "；".join("%s %s" % (s["id"], s["status"]) for s in st["steps"]))
+    for output in st.get("output_history", []):
+        lines.append("- 另存 %d 个文件到 %s，用户原话为“%s”" % (output["count"], output["directory"], output["quote"]))
     if st.get("items"):
         lines += ["", "### 关键项验证记录", "", "| 编号 | 要素 | 级别 | 谁验证 | 状态 | 证据或用户原话 |", "|---|---|---|---|---|---|"]
         for i in st["items"]:

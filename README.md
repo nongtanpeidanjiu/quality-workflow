@@ -121,6 +121,7 @@ ChatGPT 桌面版的 Work 模式和 Chat 模式不支持：前者在云端运行
 | 写文件之前先表态 | 要么声明“这是小事”并说明理由，要么复述理解、等你回复。都没做，写不了 |
 | 确认之前不动成果 | 你确认之前，只能写计划、小样和检验记录 |
 | 不能越界 | 只能改说好的范围 |
+| 可以另存到工作区外 | 你说“放到桌面/排版输出”，插件会建好目录并另存成品。已有同名文件会保留，新文件自动加编号 |
 | 不覆盖你的改动 | 你手动改过的文件，它再写之前会被拦下 |
 | 先验证、后使用 | 决定结果的东西没有验证记录，用到它的步骤不能开始 |
 | 没验证完不能交付 | 决定结果的东西没有全部验证、没通过独立检查，任务不能结束 |
@@ -154,7 +155,7 @@ ChatGPT 桌面版的 Work 模式和 Chat 模式不支持：前者在云端运行
 
 下面是 WorkBuddy 版的安装方法。**Codex 版**见本节末尾。
 
-1. 从 [Releases](../../releases) 下载 `quality-workflow-0.4.6.zip`。
+1. 从 [Releases](../../releases) 下载 `quality-workflow-0.4.7.zip`。
 2. 在 WorkBuddy 里新建一个任务，把压缩包拖进对话框，发送：
 
 ```
@@ -173,7 +174,7 @@ ChatGPT 桌面版的 Work 模式和 Chat 模式不支持：前者在云端运行
 
 ### Codex 版（ChatGPT 桌面版的 Codex 模式）
 
-1. 从 [Releases](../../releases) 下载 `quality-workflow-codex-0.4.6.zip`。
+1. 从 [Releases](../../releases) 下载 `quality-workflow-codex-0.4.7.zip`。
 2. 在 ChatGPT 桌面版的 Codex 里新建一个任务，把压缩包拖进对话框，发送：
 
 ```

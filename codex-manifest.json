@@ -1,8 +1,8 @@
 {
- "version": "0.4.6",
- "ref": "v0.4.6",
+ "version": "0.4.7",
+ "ref": "v0.4.7",
  "files": {
-  ".codex-plugin/plugin.json": "5d3612e7ed68bdf7ff0ddb6488c2b0ff2a7b9c4d2cbe124c3414ee1055079dc0",
+  ".codex-plugin/plugin.json": "42fb8b47ffe77b1f7d44514f463ebbb51c293f2a51b97844da991587cd6d1694",
   "agents/independent-checker.toml": "8ee51bcdcd49677a032e274e40b04004dff3292ae5c239cf93b9304a48e44465",
   "bin/doctor.py": "04afc0ad07b6d234b52f7685063e653616aad5d97d8d8cc3f56839a7cf4fe1d5",
   "bin/find-python.ps1": "01b43ae5d8153c089e58ebe87a62cfe58044f6311732ac5e05f5e92b52ab54f8",
@@ -15,16 +15,16 @@
   "bin/setup-python.ps1": "95f0149b95e8d527635fe213b3455c084874bd4ac1527009305c8604f05e2d7a",
   "bin/setup-python.sh": "0e06ffcae7455304f0de1ad249f4edefc8b386da1d6d85d71854a064bb0fef99",
   "hooks/codex_hook.py": "cddbd44634ee409aac777d3c5865b716734c2a27a59ab77c7a9ddb519a23ecfb",
-  "hooks/hook_handler.py": "cffc703397495308a487dde8b9025035d6629abc496d6865ccf1e99d38a235e6",
+  "hooks/hook_handler.py": "a0303c9989349e7f29f1891de031a0bf2259da925c9bbb61b0e2d3d830fbf2b1",
   "hooks/hooks.json": "ef8603405a1f448a947d10d1b55eb76e5a654ed40cb4e044f983185079e1c838",
-  "scripts/flow.py": "1e007781abf3a5c12bdfd976f2ed471fdf356606a1850309f94d7010f63b8a45",
-  "scripts/flowlib.py": "03142dd74806fc2dc5709530977e159a22a5f1b91cf478856fa916c1a2b665ab",
-  "skills/quality-workflow/SKILL.md": "371ddc6e51b984ab6cb2e18d61a4742728b24488a9605a0b317a7798cc470ffe",
+  "scripts/flow.py": "4ea9783d544790c2d229234f6a09143c08c3a912bfba4620b62bda0923423db5",
+  "scripts/flowlib.py": "5c324c37b9d5c844382f266f6695e084fbfaf5342e7e9c38e08e15f43ca3c2ae",
+  "skills/quality-workflow/SKILL.md": "480da382795ef0a73b133e130cfe50cbb4a90f103e1b8b007d1eeb585436a3f3",
   "skills/quality-workflow/assets/任务单模板.md": "fe7836d32337c3eae9d19c1ee1930769f8cbc58f789832ecd1c666cb59cf365e",
   "skills/quality-workflow/references/关键项和验证.md": "e0d170aa30a213d7ae958af91c0dc8bf617e63759afbf83cc1aa44375e87a797",
   "skills/quality-workflow/references/核验和异常.md": "0bb234ef4cbbf7ee99a8175365903c5de96820d3f4fb91e6ab20d09f7ffbd5ca",
   "skills/quality-workflow/references/资料和变更.md": "faf71f032808959cdb3ad34254610fd66575da685c89ff3e57a31a78e6277bc6",
-  "skills/quality-workflow/references/过程细则.md": "5df94661427541f8aa3b0a58ccdd9ac10290cdd4ee4bb95aecf29cb8a0841d33",
+  "skills/quality-workflow/references/过程细则.md": "ed8862d9253c0ec800c033a04a263c8e886c88e1545c99192e482fb97c83ad74",
   "skills/quality-workflow/references/需求分析.md": "06a3c9b54e8f5bc1a4b0a8489d4d7035d2616b7d5bb29048804a7947db36c004"
  }
 }

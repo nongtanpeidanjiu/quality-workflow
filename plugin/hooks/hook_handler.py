@@ -59,9 +59,14 @@ def write_rule(root, st, path, cwd, cfg=None):
     project_forbidden = (cfg or {}).get("forbidden_paths") or []
     if rel and L.matches_any(rel, project_forbidden, root):
         return "%s 在项目规则禁止改动的范围内。" % rel
+    if rel is None:
+        if not st and not L.direct_declared(root):
+            return None
+        if L.in_temp(real) and not any(L.matches_any(real, [h["directory"]]) for h in (st or {}).get("output_history", [])):
+            return None
+        return ("项目外请用 %s output 目标目录 [成品文件或成品目录] --quote 用户指定位置的原话。"
+                "程序会建目录并避开同名文件，不要改交付位置或让用户手动搬文件。不能直接覆盖、移动或删除：%s" % (qflow_cmd(), real))
     if st is None:
-        return None
-    if rel is None and L.in_temp(real):
         return None
     status = st["status"]
     if status == "受阻":
@@ -71,8 +76,6 @@ def write_rule(root, st, path, cwd, cfg=None):
             return ("确认页还没有说定（%s），现在只能写任务单、drafts/ 小样和 evidence/ 里的检验记录。说定后再动成果。"
                     "要往下走：运行 qflow status，它会列出确认前还差什么。由你验证的关键项不必在确认前完成，在用到它的步骤之前验证即可。" % st["status"])
         return "任务处于 %s，成果已送检，不能再改。需要修改请用 qflow change。" % st["status"]
-    if rel is None:
-        return "这个路径在项目之外，不在已确认的范围内：%s。要改就先走变更流程。" % real
     if L.matches_any(rel, st["scope"].get("forbidden"), root):
         return "%s 在禁止改动的范围内。范围外的问题只报告，不修改。" % rel
     if not L.matches_any(rel, st["scope"].get("allowed"), root):
@@ -454,8 +457,8 @@ def session_start(d, root):
 
 
 def prompt_submit(d, root):
-    L.log_user_message(root, d.get("prompt", ""))
     L.mark_prompt(root)
+    L.log_user_message(root, d.get("prompt", ""))
     st, _ = L.resolve_task(root)
     if st:
         note("【quality-workflow】判断这条消息是否改变了需求、范围或某个关键项；有变化就按变更流程处理。用户说“不对”时先停下，弄清是哪一项理解错了。", "UserPromptSubmit")
